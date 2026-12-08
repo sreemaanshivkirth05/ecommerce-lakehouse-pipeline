@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check src/ dags/ tests/
+
+      - name: Unit tests
+        env:
+          STORAGE_BACKEND: local
+        run: pytest tests/ -v
+
+  integration:
+    name: End-to-end against Postgres
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: warehouse
+          POSTGRES_PASSWORD: warehouse
+          POSTGRES_DB: warehouse
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U warehouse"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      STORAGE_BACKEND: local
+      LOCAL_LAKE_ROOT: ./.lake
+      WAREHOUSE_BACKEND: postgres
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: warehouse
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: warehouse
+      DBT_TARGET: postgres
+      DBT_PROFILES_DIR: ${{ github.workspace }}/dbt/ecommerce
+      # Keep CI fast; the quality logic is identical at any volume.
+      GEN_CUSTOMERS: "3000"
+      GEN_ORDERS: "9000"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install "dbt-core>=1.7" "dbt-postgres>=1.7"
+
+      - name: Land the source feeds
+        run: python -m src.generate_source_data --ingest-date 2024-09-17
+
+      - name: Run the pipeline
+        run: python -m src.pipeline --ingest-date 2024-09-17
+
+      - name: Build dbt models
+        working-directory: dbt/ecommerce
+        run: dbt run
+
+      - name: Run dbt tests
+        working-directory: dbt/ecommerce
+        run: dbt test
+
+  dag-validation:
+    name: Airflow DAG parses
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Airflow
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install "apache-airflow>=3.0,<3.2" apache-airflow-providers-standard
+
+      - name: Import the DAG bag
+        env:
+          AIRFLOW_HOME: /tmp/airflow
+          STORAGE_BACKEND: local
+        run: |
+          python - <<'PY'
+          import sys
+          from airflow.models.dagbag import DagBag
+
+          bag = DagBag(dag_folder="dags", include_examples=False)
+          if bag.import_errors:
+              for path, error in bag.import_errors.items():
+                  print(f"::error file={path}::{error}")
+              sys.exit(1)
+
+          dag = bag.dags["ecommerce_lakehouse"]
+          print(f"parsed {len(bag.dags)} DAG(s), {len(dag.tasks)} task(s)")
+          PY

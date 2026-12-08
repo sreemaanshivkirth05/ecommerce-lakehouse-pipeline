@@ -1,0 +1,18 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4"]
+ignore = [
+    "E501",  # long lines are handled by the formatter, not the linter
+    "B008",  # dataclass field(default_factory=...) reads as a call in a default
+]
+
+[tool.ruff.lint.per-file-ignores]
+"dags/*" = ["E402"]  # sys.path must be set before the project imports
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["ignore::DeprecationWarning"]

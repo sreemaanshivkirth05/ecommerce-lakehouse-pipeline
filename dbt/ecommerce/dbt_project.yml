@@ -1,0 +1,34 @@
+name: "ecommerce"
+version: "1.0.0"
+config-version: 2
+
+profile: "ecommerce"
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+seed-paths: ["seeds"]
+
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+vars:
+  # Order statuses that count toward recognised revenue. Defined once here so
+  # the Python Gold stage and every dbt model agree on what "revenue" means.
+  revenue_statuses: ["completed", "shipped"]
+
+  # Marts are rebuilt in full each run. The dataset is small enough that
+  # incremental logic would add failure modes without buying anything.
+  lookback_days: 0
+
+models:
+  ecommerce:
+    +materialized: table
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: marts

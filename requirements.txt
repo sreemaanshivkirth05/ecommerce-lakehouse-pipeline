@@ -1,0 +1,25 @@
+# Core pipeline
+pandas>=2.1
+numpy>=1.26
+pyarrow>=14.0
+
+# Object storage (S3 and MinIO share the boto3 client)
+boto3>=1.34
+
+# Warehouse adapters
+psycopg2-binary>=2.9
+# Install only for the Snowflake target:
+#   pip install "snowflake-connector-python[pandas]>=3.6"
+
+# Transformations and tests
+dbt-core>=1.7
+dbt-postgres>=1.7
+# dbt-snowflake>=1.7   # for the Snowflake target
+
+# Orchestration (not needed to run the pipeline directly)
+apache-airflow>=3.0,<3.2
+apache-airflow-providers-standard>=0.1
+
+# Development
+pytest>=7.4
+ruff>=0.4
