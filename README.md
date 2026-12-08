@@ -337,7 +337,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 102 tests; the warehouse ones skip without a Postgres
+make test   # 104 tests; the warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -361,10 +361,19 @@ outnumbered its completed sales broke the bound. It now divides by
 `fulfilled_units`. The bug was invisible at the default volume and would have
 reached a dashboard.
 
-CI runs three jobs: lint and unit tests, a full end-to-end run against a real
-Postgres service container, and a DAG-parse check. The end-to-end job runs the
-pipeline and dbt *twice* over the same warehouse, because the second run is
-where the interesting failures live — the first run of anything works.
+CI runs three jobs: lint and unit tests **across pandas 2 and 3**, a full
+end-to-end run against a real Postgres service container, and a DAG-parse
+check. The end-to-end job runs the pipeline and dbt *twice* over the same
+warehouse, because the second run is where the interesting failures live — the
+first run of anything works.
+
+The pandas matrix exists because warehouse column types are derived from
+pandas dtypes, and the two versions infer them differently. Mapping over a
+text column yields `int64` under pandas 3 and `object` under pandas 2, so the
+same code produced a BIGINT `customer_sk` locally and a TEXT one in CI, and
+every join against it failed with `operator does not exist: text = bigint`.
+Dtypes written to the warehouse are now pinned explicitly in `src/scd2.py`, and
+the matrix keeps them honest.
 
 ## Layout
 
@@ -387,7 +396,7 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  102 pytest tests
+tests/                  104 pytest tests
 ```
 
 ## Known limitations

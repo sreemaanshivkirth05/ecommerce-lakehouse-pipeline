@@ -231,14 +231,51 @@ DIMENSION_COLUMNS = (
 )
 
 
+#: Explicit dtype for every column the dimension writes.
+#:
+#: The warehouse column type is derived from the frame's dtype, and pandas
+#: infers dtypes differently across versions: mapping over a text column yields
+#: `int64` under pandas 3's StringDtype and `object` under pandas 2's. Inferred
+#: `object` becomes TEXT, so the same code produced a BIGINT `customer_sk` on
+#: one machine and a TEXT one on another, and the join against it failed with
+#: "operator does not exist: text = bigint". Pinning the dtypes here makes the
+#: warehouse schema a property of this module rather than of the installed
+#: pandas.
+DIMENSION_DTYPES = {
+    "customer_version_sk": "int64",
+    "customer_sk": "int64",
+    "version": "int64",
+    "customer_id": "string",
+    "email": "string",
+    "full_name": "string",
+    "country": "string",
+    "lifetime_value_tier": "string",
+    "attribute_hash": "string",
+    "valid_from": "string",
+    "valid_to": "string",
+    "is_current": "boolean",
+    "marketing_opt_in": "boolean",
+    "signup_date": "datetime64[ns]",
+}
+
+
 def _shape(frame: pd.DataFrame) -> pd.DataFrame:
-    """Project onto the dimension's columns, in order."""
+    """Project onto the dimension's columns, in order, with pinned dtypes."""
     out = frame.copy()
     for column in DIMENSION_COLUMNS:
         if column not in out.columns:
             out[column] = None
-    out["valid_from"] = out["valid_from"].astype("string")
-    out["valid_to"] = out["valid_to"].astype("string")
+
+    for column, dtype in DIMENSION_DTYPES.items():
+        if column not in out.columns:
+            continue
+        if dtype == "datetime64[ns]":
+            out[column] = pd.to_datetime(out[column], errors="coerce")
+        elif dtype == "int64":
+            out[column] = pd.to_numeric(out[column], errors="coerce").astype("int64")
+        else:
+            out[column] = out[column].astype(dtype)
+
     return out[list(DIMENSION_COLUMNS)]
 
 

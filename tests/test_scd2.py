@@ -345,3 +345,33 @@ def test_keys_are_large_enough_to_expose_the_precision_problem():
         "keys below 2**53 round-trip through float64, so the regression test "
         "above would not actually test anything"
     )
+
+
+def test_written_dtypes_do_not_depend_on_pandas_inference():
+    """The warehouse schema must be a property of this module.
+
+    Mapping over a text column yields int64 under pandas 3's StringDtype and
+    object under pandas 2's. Inferred object becomes a TEXT column, so the
+    same code produced a BIGINT customer_sk on one machine and TEXT on
+    another, and the join against it failed with
+    "operator does not exist: text = bigint".
+    """
+    result = scd2.plan(customers(), pd.DataFrame(), "2024-09-01")
+    shaped = scd2._shape(result.new_versions)
+
+    assert shaped["customer_sk"].dtype == "int64"
+    assert shaped["customer_version_sk"].dtype == "int64"
+    assert shaped["version"].dtype == "int64"
+    assert str(shaped["is_current"].dtype) == "boolean"
+    assert str(shaped["valid_from"].dtype) in {"string", "object"}
+
+
+def test_shape_survives_object_dtype_input():
+    """What pandas 2 hands over: plain object columns throughout."""
+    result = scd2.plan(customers(), pd.DataFrame(), "2024-09-01")
+    degraded = result.new_versions.astype(object)
+
+    shaped = scd2._shape(degraded)
+
+    assert shaped["customer_sk"].dtype == "int64"
+    assert shaped["customer_version_sk"].dtype == "int64"
