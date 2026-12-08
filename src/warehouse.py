@@ -113,6 +113,59 @@ class PostgresWarehouse:
         log.info("loaded %s.%s (%d rows)", schema, table, len(frame))
         return len(frame)
 
+    def table_exists(self, schema: str, table: str) -> bool:
+        """Check the catalogue directly.
+
+        Inferring existence from a failed SELECT would make a permissions or
+        connectivity problem look identical to "first run".
+        """
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = %s AND table_name = %s
+                """,
+                (schema, table),
+            )
+            return cur.fetchone() is not None
+
+    def append_rows(self, frame: pd.DataFrame, schema: str, table: str) -> int:
+        """Append rows, creating the table only if it does not yet exist.
+
+        Unlike :meth:`replace_table` this never drops the table, so grants and
+        indexes survive and there is no window where the table is missing.
+        """
+        if frame.empty:
+            return 0
+
+        from psycopg2.extras import execute_values
+
+        types = _column_types(frame, _PG_TYPES, "TEXT")
+        columns = list(types)
+        column_sql = ", ".join(f'"{c}"' for c in columns)
+
+        # NaN/NaT are not valid SQL parameters; None is.
+        records = [
+            tuple(None if pd.isna(value) else value for value in row)
+            for row in frame[columns].itertuples(index=False, name=None)
+        ]
+
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            cur.execute(
+                f'CREATE TABLE IF NOT EXISTS "{schema}"."{table}" '
+                f"({', '.join(f'{chr(34)}{c}{chr(34)} {t}' for c, t in types.items())})"
+            )
+            execute_values(
+                cur,
+                f'INSERT INTO "{schema}"."{table}" ({column_sql}) VALUES %s',
+                records,
+                page_size=1000,
+            )
+
+        log.info("appended %d row(s) to %s.%s", len(records), schema, table)
+        return len(records)
+
     def query(self, sql: str, params: Sequence[Any] | None = None) -> pd.DataFrame:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(sql, params)
@@ -180,6 +233,52 @@ class SnowflakeWarehouse:
             if not success:
                 raise RuntimeError(f"write_pandas failed for {schema}.{table}")
         log.info("loaded %s.%s (%d rows)", schema, table, nrows)
+        return nrows
+
+    def table_exists(self, schema: str, table: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = %s AND table_name = %s
+                """,
+                (schema.upper(), table.upper()),
+            )
+            return cur.fetchone() is not None
+
+    def append_rows(self, frame: pd.DataFrame, schema: str, table: str) -> int:
+        """Append rows without dropping the table.
+
+        ``write_pandas`` appends by default; the explicit ``overwrite=False``
+        is there so the intent survives a future reader.
+        """
+        if frame.empty:
+            return 0
+
+        from snowflake.connector.pandas_tools import write_pandas
+
+        staged = frame.copy()
+        staged.columns = [str(c).upper() for c in staged.columns]
+        types = _column_types(staged, _SF_TYPES, "VARCHAR")
+        columns = ", ".join(f"{c} {t}" for c, t in types.items())
+
+        with self.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+            cur.execute(f"CREATE TABLE IF NOT EXISTS {schema}.{table.upper()} ({columns})")
+            success, _, nrows, _ = write_pandas(
+                conn,
+                staged,
+                table.upper(),
+                schema=schema,
+                quote_identifiers=False,
+                overwrite=False,
+            )
+            if not success:
+                raise RuntimeError(f"write_pandas append failed for {schema}.{table}")
+
+        log.info("appended %d row(s) to %s.%s", nrows, schema, table)
         return nrows
 
     def query(self, sql: str, params: Sequence[Any] | None = None) -> pd.DataFrame:

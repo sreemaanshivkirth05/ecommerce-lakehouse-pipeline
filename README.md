@@ -221,7 +221,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 46 tests, no Docker and no network
+make test   # 53 tests; the 7 warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -269,7 +269,7 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  46 pytest tests
+tests/                  53 pytest tests
 ```
 
 ## Known limitations
@@ -278,8 +278,5 @@ tests/                  46 pytest tests
   volume that's the right trade — incremental logic adds failure modes it
   doesn't yet buy anything for — but it would need partition-aware loads before
   running at real scale.
-- **`audit` and `ops` tables append by read-concat-replace.** One code path
-  across both warehouses, and the tables are small, but it is the wrong shape
-  for high volume and should become a true `INSERT` first.
 - **Source data is synthetic.** The feeds are generated, not extracted. The
   extract step is the one piece a real deployment would replace.

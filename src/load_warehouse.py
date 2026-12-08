@@ -37,26 +37,20 @@ def load_models(warehouse, models: dict[str, pd.DataFrame], schema: str = ANALYT
     return loaded
 
 
-def _append(warehouse, frame: pd.DataFrame, schema: str, table: str) -> None:
+def _append(warehouse, frame: pd.DataFrame, schema: str, table: str) -> int:
     """Append to a table, creating it on first use.
 
-    Implemented as read-existing + concat + replace. That is the honest trade:
-    it keeps one code path across Postgres and Snowflake and these tables are
-    small, but it would need replacing with a true append before this ran at
-    any real volume.
+    A true ``INSERT``: the existing history is never read back, and the table is
+    never dropped, so cost stays proportional to the new rows and grants and
+    indexes survive. These are the two tables designed to grow across every
+    run, which is exactly where rewriting the full history each night would
+    hurt most.
     """
+    if frame.empty:
+        return 0
+
     warehouse.ensure_schema(schema)
-    existing = pd.DataFrame()
-    try:
-        existing = warehouse.query(f'SELECT * FROM "{schema}"."{table}"')
-    except Exception:
-        log.debug("%s.%s does not exist yet; creating", schema, table)
-
-    if not existing.empty:
-        existing.columns = [str(c).lower() for c in existing.columns]
-        frame = pd.concat([existing, frame], ignore_index=True)
-
-    warehouse.replace_table(frame, schema, table)
+    return warehouse.append_rows(frame, schema, table)
 
 
 def load_quality_audit(
