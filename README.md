@@ -221,7 +221,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 53 tests; the 7 warehouse ones skip without a Postgres
+make test   # 59 tests; the 13 warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -246,8 +246,9 @@ outnumbered its completed sales broke the bound. It now divides by
 reached a dashboard.
 
 CI runs three jobs: lint and unit tests, a full end-to-end run against a real
-Postgres service container followed by `dbt run` and `dbt test`, and a DAG-parse
-check.
+Postgres service container, and a DAG-parse check. The end-to-end job runs the
+pipeline and dbt *twice* over the same warehouse, because the second run is
+where the interesting failures live — the first run of anything works.
 
 ## Layout
 
@@ -269,7 +270,7 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  53 pytest tests
+tests/                  59 pytest tests
 ```
 
 ## Known limitations

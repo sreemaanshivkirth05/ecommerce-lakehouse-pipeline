@@ -94,23 +94,66 @@ class PostgresWarehouse:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
 
+    def column_names(self, schema: str, table: str) -> list[str]:
+        """Current column names, in ordinal order."""
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = %s
+                ORDER BY ordinal_position
+                """,
+                (schema, table),
+            )
+            return [row[0] for row in cur.fetchall()]
+
     def replace_table(self, frame: pd.DataFrame, schema: str, table: str) -> int:
+        """Replace a table's contents, preserving it where possible.
+
+        Dropping the table would be simpler, but dbt materialises its staging
+        models as views over these tables; a ``DROP`` is then refused, and a
+        ``DROP ... CASCADE`` would destroy those views as a side effect of
+        loading a fact table, leaving them missing until the next ``dbt run``.
+
+        So an existing table with an unchanged column set is ``TRUNCATE``d and
+        refilled inside one transaction: dependent views keep working, and a
+        concurrent reader sees either the old contents or the new. The table is
+        only recreated when its shape has genuinely changed.
+        """
         types = _column_types(frame, _PG_TYPES, "TEXT")
-        columns = ", ".join(f'"{c}" {t}' for c, t in types.items())
+        column_ddl = ", ".join(f'"{c}" {t}' for c, t in types.items())
 
         buffer = io.StringIO()
         frame.to_csv(buffer, index=False, header=False, na_rep="", quoting=csv.QUOTE_MINIMAL)
         buffer.seek(0)
 
+        exists = self.table_exists(schema, table)
+        same_shape = exists and self.column_names(schema, table) == list(types)
+
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
-            cur.execute(f'DROP TABLE IF EXISTS "{schema}"."{table}"')
-            cur.execute(f'CREATE TABLE "{schema}"."{table}" ({columns})')
+
+            if same_shape:
+                cur.execute(f'TRUNCATE TABLE "{schema}"."{table}"')
+            else:
+                if exists:
+                    log.warning(
+                        "%s.%s changed shape; recreating it and dropping any "
+                        "dependent objects, which will need rebuilding",
+                        schema, table,
+                    )
+                    cur.execute(f'DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE')
+                cur.execute(f'CREATE TABLE "{schema}"."{table}" ({column_ddl})')
+
             cur.copy_expert(
                 f"COPY \"{schema}\".\"{table}\" FROM STDIN WITH (FORMAT csv, NULL '')",
                 buffer,
             )
-        log.info("loaded %s.%s (%d rows)", schema, table, len(frame))
+
+        log.info(
+            "loaded %s.%s (%d rows, %s)",
+            schema, table, len(frame), "truncated" if same_shape else "created",
+        )
         return len(frame)
 
     def table_exists(self, schema: str, table: str) -> bool:
@@ -222,17 +265,43 @@ class SnowflakeWarehouse:
         types = _column_types(staged, _SF_TYPES, "VARCHAR")
         columns = ", ".join(f"{c} {t}" for c, t in types.items())
 
+        exists = self.table_exists(schema, table)
+        same_shape = exists and self.column_names(schema, table) == list(types)
+
         with self.connect() as conn:
             cur = conn.cursor()
             cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
-            cur.execute(f"DROP TABLE IF EXISTS {schema}.{table.upper()}")
-            cur.execute(f"CREATE TABLE {schema}.{table.upper()} ({columns})")
+
+            if same_shape:
+                # Snowflake permits dropping a table that views depend on, and
+                # leaves those views silently broken until the next dbt run.
+                # Truncating keeps them valid.
+                cur.execute(f"TRUNCATE TABLE {schema}.{table.upper()}")
+            else:
+                if exists:
+                    log.warning(
+                        "%s.%s changed shape; recreating it and invalidating any "
+                        "dependent views, which will need rebuilding",
+                        schema, table,
+                    )
+                    cur.execute(f"DROP TABLE IF EXISTS {schema}.{table.upper()}")
+                cur.execute(f"CREATE TABLE {schema}.{table.upper()} ({columns})")
+
             success, _, nrows, _ = write_pandas(
-                conn, staged, table.upper(), schema=schema, quote_identifiers=False
+                conn,
+                staged,
+                table.upper(),
+                schema=schema,
+                quote_identifiers=False,
+                overwrite=False,
             )
             if not success:
                 raise RuntimeError(f"write_pandas failed for {schema}.{table}")
-        log.info("loaded %s.%s (%d rows)", schema, table, nrows)
+
+        log.info(
+            "loaded %s.%s (%d rows, %s)",
+            schema, table, nrows, "truncated" if same_shape else "created",
+        )
         return nrows
 
     def table_exists(self, schema: str, table: str) -> bool:
@@ -246,6 +315,19 @@ class SnowflakeWarehouse:
                 (schema.upper(), table.upper()),
             )
             return cur.fetchone() is not None
+
+    def column_names(self, schema: str, table: str) -> list[str]:
+        with self.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = %s
+                ORDER BY ordinal_position
+                """,
+                (schema.upper(), table.upper()),
+            )
+            return [row[0] for row in cur.fetchall()]
 
     def append_rows(self, frame: pd.DataFrame, schema: str, table: str) -> int:
         """Append rows without dropping the table.

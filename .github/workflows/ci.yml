@@ -102,6 +102,28 @@ jobs:
         working-directory: dbt/ecommerce
         run: dbt test
 
+      # Regression guard for #2: the Gold load must not break dbt's views, so
+      # a second day's run has to succeed against a warehouse dbt has touched.
+      - name: Second run over a warehouse dbt has already built
+        run: |
+          python -m src.generate_source_data --ingest-date 2024-09-18
+          python -m src.pipeline --ingest-date 2024-09-18
+
+      - name: Rebuild and retest dbt after the second run
+        working-directory: dbt/ecommerce
+        run: dbt run && dbt test
+
+      - name: Audit history must accumulate across both runs
+        run: |
+          python - <<'PY'
+          from src.warehouse import get_warehouse
+
+          wh = get_warehouse()
+          runs = wh.query('SELECT DISTINCT run_id FROM "audit"."quality_checks"')
+          assert len(runs) == 2, f"expected 2 runs in the audit table, found {len(runs)}"
+          print(f"audit table holds {len(runs)} distinct runs")
+          PY
+
   dag-validation:
     name: Airflow DAG parses
     runs-on: ubuntu-latest
