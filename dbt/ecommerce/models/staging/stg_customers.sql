@@ -1,22 +1,26 @@
--- Customer attributes as of the latest snapshot.
+-- Current state of each customer, one row apiece.
 --
--- Lifetime order counts used to live on the dimension. They moved to
--- mart_customer_value once the pipeline became partitioned, because a
--- dimension built from one day's slice cannot compute a lifetime measure.
+-- dim_customers now holds full Type 2 history, so every join that wants "as
+-- they are now" filters to the open version here rather than repeating
+-- `where is_current` at every call site. Anything that wants the attributes as
+-- they stood on a given date joins dim_customers directly on its validity
+-- range; mart_order_tier_attribution is the worked example.
 
 with source as (
     select * from {{ source('analytics', 'dim_customers') }}
+    where is_current
 )
 
 select
     customer_sk,
+    customer_version_sk,
     customer_id,
     email,
     full_name,
     country,
     signup_date,
-    snapshot_date,
-    days_since_signup,
     marketing_opt_in,
-    lifetime_value_tier
+    lifetime_value_tier,
+    version      as current_version,
+    valid_from   as current_since
 from source

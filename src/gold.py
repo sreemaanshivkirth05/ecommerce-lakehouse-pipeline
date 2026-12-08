@@ -238,6 +238,13 @@ def build_fct_order_items(
         how="left",
     )
 
+    # A left merge that finds no product puts NaN in product_sk and promotes
+    # the column to float64, which cannot hold a 19-digit key exactly. Silver
+    # guarantees the foreign key resolves, so this should never bite - but a
+    # surrogate key silently losing its low bits is not a failure worth
+    # leaving to an upstream guarantee.
+    frame["product_sk"] = frame["product_sk"].astype("Int64")
+
     frame["unit_cost"] = pd.to_numeric(frame["unit_cost"], errors="coerce")
     frame["line_cost"] = (frame["unit_cost"] * frame["quantity"]).round(2)
     frame["line_margin"] = (frame["line_total"] - frame["line_cost"]).round(2)

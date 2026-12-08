@@ -20,15 +20,27 @@ sources:
 
       - name: dim_customers
         description: >
-          One row per customer, as of the most recent snapshot. Carries
-          attributes only; lifetime measures are computed in the marts from
-          the accumulated facts.
+          Type 2 history: one row per customer *version*, with a validity
+          range. Carries attributes only; lifetime measures are computed in
+          the marts from the accumulated facts.
         columns:
+          - name: customer_version_sk
+            description: Unique per version.
+            data_tests: [unique, not_null]
           - name: customer_sk
-            data_tests: [unique, not_null]
+            description: >
+              Durable key for the customer, shared by all their versions, so
+              it is deliberately not unique in this table.
+            data_tests: [not_null]
           - name: customer_id
-            data_tests: [unique, not_null]
+            data_tests: [not_null]
           - name: country
+            data_tests: [not_null]
+          - name: version
+            data_tests: [not_null]
+          - name: valid_from
+            data_tests: [not_null]
+          - name: is_current
             data_tests: [not_null]
 
       - name: dim_products
@@ -56,11 +68,13 @@ sources:
           - name: order_id
             data_tests: [unique, not_null]
           - name: customer_sk
-            description: Must resolve to a customer; orphans are quarantined in Silver.
+            description: >
+              Durable customer key. Must resolve to exactly one open version;
+              orphans are quarantined in Silver.
             data_tests:
               - not_null
               - relationships:
-                  to: source('analytics', 'dim_customers')
+                  to: ref('stg_customers')
                   field: customer_sk
           - name: status
             data_tests:

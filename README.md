@@ -44,7 +44,7 @@ variables. No credentials are needed to run it or to read it.
 
 A single run processes **187,873 source rows** across six datasets and produces
 five warehouse models, with 96 quality-check results written to an audit table
-and 68 dbt tests over the output.
+and 74 dbt tests over the output.
 
 ```
 bronze   187,873 rows landed with lineage
@@ -198,6 +198,68 @@ deliberately stops here. Anything that is a *business definition* — what count
 as recognised revenue, when a customer is churned — lives in version-controlled
 dbt SQL an analyst can read and change, not inside a Python transform.
 
+## Customer history (Type 2)
+
+`dim_customers` keeps full history. A customer's tier, country and marketing
+opt-in are versioned; a corrected email or name overwrites in place, because a
+typo fix is not a historical fact and versioning it would manufacture a change
+that never happened in the business.
+
+| column | meaning |
+|---|---|
+| `customer_version_sk` | unique per version |
+| `customer_sk` | durable key, shared by all versions of a customer |
+| `valid_from` / `valid_to` | half-open range `[from, to)` |
+| `is_current` | the open version |
+| `attribute_hash` | digest of the tracked attributes |
+
+Keeping both keys is the design decision. Facts reference `customer_sk`, so an
+ordinary "as they are now" join stays a simple equi-join against
+`stg_customers`; a point-in-time question joins on `customer_sk` *and* the
+validity range. Pointing facts at `customer_version_sk` would mean rewriting
+every historical fact whenever a customer's attributes changed.
+
+`mart_order_tier_attribution` is the worked example, and the reason the whole
+thing exists: joining orders to the *current* customer row answers a different
+question than it appears to, restating every historical order under the
+customer's present-day tier. A tier cohort analysis built that way is wrong and
+nothing flags it.
+
+Three dbt tests defend the invariants: exactly one open version per customer,
+no overlapping validity ranges, and every order matching exactly one version.
+That last one distinguishes the two failure modes — zero matches means a gap,
+two means an overlap.
+
+Loading reads the open versions, compares an attribute hash, then closes and
+inserts. It is O(dimension) rather than O(partition), which is acceptable
+precisely here: a dimension is small by construction, and the alternative is a
+correlated merge that is much harder to test. Reprocessing a date is a no-op,
+and a snapshot older than a customer's current version is ignored rather than
+reopening history later partitions have moved past.
+
+### A bug worth keeping
+
+The dbt tests caught this before it reached anything. Versions were being
+opened without the previous one ever being closed, so 24 customers ended up
+with a dozen open versions each.
+
+The cause was surrogate-key precision. Keys are 19-digit integers. A join that
+finds no match — a customer appearing for the first time — puts `NaN` in the
+key column, which promotes it from `int64` to `float64`, and a float64 holds
+only 53 bits exactly:
+
+```
+original key:  4611686018427400249
+via float64:   4611686018427400192
+```
+
+The key came back 57 lower, so `UPDATE ... WHERE customer_version_sk = ...`
+matched nothing and closed no rows. Nothing raised; the dimension just quietly
+grew wrong. The fix is nullable `Int64` rather than `int64`, so NA travels
+without leaving the integer domain, and `test_keys_are_large_enough_to_expose_the_precision_problem`
+asserts the keys stay above 2^53 so the regression test cannot pass for the
+wrong reason.
+
 ## dbt
 
 Four marts sit on the star schema:
@@ -211,7 +273,7 @@ Four marts sit on the star schema:
   next month against the same data gives the same answer
 - `mart_channel_performance` — monthly revenue and basket shape per channel
 
-**68 tests**: uniqueness, not-null, accepted values and relationships from
+**74 tests**: uniqueness, not-null, accepted values and relationships from
 `_sources.yml` and `_models.yml`, plus four singular tests. The one worth
 calling out is `assert_daily_revenue_ties_to_orders`, which reconciles the mart
 back to the fact it was built from — that's the test that catches a join
@@ -275,7 +337,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 80 tests; the 31 warehouse ones skip without a Postgres
+make test   # 102 tests; the warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -315,6 +377,7 @@ src/
   generate_source_data.py
   bronze.py  silver.py  gold.py
   load_warehouse.py     analytics, audit and ops loads
+  scd2.py               Type 2 dimension planning and loading
   quality/
     contracts.py        per-dataset schema contracts
     checks.py           the seven check families
@@ -324,14 +387,15 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  80 pytest tests
+tests/                  102 pytest tests
 ```
 
 ## Known limitations
 
-- **Dimensions are Type 1.** Attributes are overwritten in place, so a
-  customer's tier history is not queryable. The generator already produces
-  those changes; capturing them needs a Type 2 dimension.
+- **`dim_products` is Type 1.** Only customers are versioned. "What tier were
+  they when they ordered" is a real question; "what was this product's name
+  last March" generally is not, and versioning a dimension nobody queries
+  historically is cost without benefit.
 - **Reprocessing beyond the dbt lookback window needs `--full-refresh`.**
   `mart_daily_revenue` only recomputes dates touched in the last
   `lookback_days` of partitions.

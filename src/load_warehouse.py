@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from src import scd2
 from src.config import PARTITION_COLUMN, PARTITIONED_MODELS
 from src.quality.checks import QualityReport, combine
 
@@ -37,9 +38,16 @@ OPS_SCHEMA = "ops"
 #: facts. ``dim_date`` is absent deliberately: it is a static calendar with
 #: nothing to accumulate.
 ACCUMULATING_DIMENSIONS = {
-    "dim_customers": ("customer_id",),
     "dim_products": ("product_id",),
 }
+
+#: Dimensions kept with full Type 2 history.
+#:
+#: Only dim_customers, because only its attributes are asked about
+#: historically: "what tier were they when they ordered" is a real question,
+#: "what was this product's name last March" is not. Versioning a dimension
+#: nobody queries historically is cost without benefit.
+SCD2_DIMENSIONS = ("dim_customers",)
 
 
 def load_models(
@@ -63,6 +71,9 @@ def load_models(
             loaded[name] = warehouse.merge_partition(
                 frame, schema, name, PARTITION_COLUMN, ingest_date
             )
+        elif name in SCD2_DIMENSIONS:
+            result = scd2.load(warehouse, frame, schema, name, ingest_date)
+            loaded[name] = len(result.new_versions)
         elif name in ACCUMULATING_DIMENSIONS:
             loaded[name] = warehouse.upsert(
                 frame,
