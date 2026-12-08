@@ -40,7 +40,17 @@ models:
           - accepted_range:
               min_value: 0
               inclusive: true
+      - name: fulfilled_units
+        description: >
+          Units that left the warehouse (completed, shipped or returned), and
+          so the correct denominator for the return rate.
+        data_tests:
+          - not_null
+          - accepted_range:
+              min_value: 0
+              inclusive: true
       - name: return_rate_pct
+        description: Returned units as a share of fulfilled units.
         data_tests:
           - accepted_range:
               min_value: 0

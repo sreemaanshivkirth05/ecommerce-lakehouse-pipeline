@@ -39,14 +39,14 @@ variables. No credentials are needed to run it or to read it.
 
 A single run processes **187,873 source rows** across six datasets and produces
 five warehouse models, with 96 quality-check results written to an audit table
-and 64 dbt tests over the output.
+and 66 dbt tests over the output.
 
 ```
 bronze   187,873 rows landed with lineage
 silver   183,777 clean rows, 4,096 quarantined (2.2%)
 gold     dim_date 700 · dim_customers 11,910 · dim_products 2,000
          fct_orders 39,418 · fct_order_items 74,612
-dbt      8 models, 64 tests, all passing
+dbt      8 models, 66 tests, all passing
 ```
 
 ## Quick start
@@ -157,7 +157,7 @@ Four marts sit on the star schema:
   next month against the same data gives the same answer
 - `mart_channel_performance` — monthly revenue and basket shape per channel
 
-**64 tests**: uniqueness, not-null, accepted values and relationships from
+**66 tests**: uniqueness, not-null, accepted values and relationships from
 `_sources.yml` and `_models.yml`, plus four singular tests. The one worth
 calling out is `assert_daily_revenue_ties_to_orders`, which reconciles the mart
 back to the fact it was built from — that's the test that catches a join
@@ -229,11 +229,21 @@ exactly one thing, and assert that the specific gate responsible notices — and
 that it stays quiet when the data is fine. `test_gate_fails_when_too_much_is_quarantined`
 exists to prove the gate can fail at all.
 
-That approach has already earned its keep. `test_currency_symbol_is_repaired_by_silver_cast`
-caught a real bug: the cast checked `series.dtype == object`, but pandas 3 infers
-a dedicated `str` dtype for text columns, so the currency-stripping branch never
-ran and every `$`-prefixed price was being silently quarantined as a null
-instead of repaired.
+That approach has already earned its keep twice.
+`test_currency_symbol_is_repaired_by_silver_cast` caught a bug where the cast
+checked `series.dtype == object`, but pandas 3 infers a dedicated `str` dtype
+for text columns, so the currency-stripping branch never ran and every
+`$`-prefixed price was being silently quarantined as a null instead of repaired.
+
+The second came from CI rather than the suite, which is the better argument for
+running the pipeline end to end on every push. CI runs at a smaller data volume
+than local development, and at that volume `mart_product_performance` produced a
+`return_rate_pct` above 100% for six products — the rate divided returned units
+by *recognised* units, and `returned` is not a recognised status, so the
+numerator was not a subset of the denominator. Any product whose returns
+outnumbered its completed sales broke the bound. It now divides by
+`fulfilled_units`. The bug was invisible at the default volume and would have
+reached a dashboard.
 
 CI runs three jobs: lint and unit tests, a full end-to-end run against a real
 Postgres service container followed by `dbt run` and `dbt test`, and a DAG-parse
