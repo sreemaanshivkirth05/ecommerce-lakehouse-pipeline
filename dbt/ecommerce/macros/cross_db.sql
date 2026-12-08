@@ -23,3 +23,15 @@
         else {{ numerator }} / {{ denominator }}
     end
 {% endmacro %}
+
+
+{% macro date_minus_days(expression, days) %}
+    {#- Subtract whole days from a date expression, on either dialect. -#}
+    {%- if target.type == 'postgres' -%}
+        {#- date - integer yields a date in Postgres; subtracting an interval
+            would yield a timestamp and break comparison against a date. -#}
+        (cast({{ expression }} as date) - {{ days }})
+    {%- else -%}
+        dateadd(day, -{{ days }}, cast({{ expression }} as date))
+    {%- endif -%}
+{% endmacro %}

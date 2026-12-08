@@ -2,6 +2,8 @@
 
 SHELL := /bin/bash
 INGEST_DATE ?= $(shell date +%F)
+START ?= $(shell date -d '13 days ago' +%F 2>/dev/null || date -v-13d +%F)
+END ?= $(shell date +%F)
 DBT_DIR := dbt/ecommerce
 
 export DBT_PROFILES_DIR := $(CURDIR)/$(DBT_DIR)
@@ -36,8 +38,13 @@ logs: ## Tail Airflow logs
 	docker compose logs -f airflow
 
 .PHONY: generate
-generate: ## Land the six source feeds in the raw zone
+generate: ## Land one partition of the six source feeds
 	python -m src.generate_source_data --ingest-date $(INGEST_DATE)
+
+.PHONY: backfill
+backfill: ## Generate and process a date range: make backfill START=... END=...
+	python -m src.generate_source_data --start $(START) --end $(END)
+	python -m src.pipeline --start $(START) --end $(END)
 
 .PHONY: pipeline
 pipeline: ## Run raw -> bronze -> silver -> gold -> warehouse

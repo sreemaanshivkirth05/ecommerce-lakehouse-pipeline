@@ -77,7 +77,12 @@ DEFAULT_ARGS = {
     description="Medallion pipeline for the six e-commerce source feeds.",
     schedule="0 2 * * *",
     start_date=datetime(2024, 9, 1),
-    catchup=False,
+    # Catchup is on because each run now owns a partition: a missed day is a
+    # missing partition, and backfilling it reproduces exactly that slice.
+    catchup=True,
+    # One run at a time. The fact merges are partition-scoped and would be
+    # safe in parallel, but the dimension snapshots are not: two runs would
+    # race to replace them and the winner would be whichever finished last.
     max_active_runs=1,
     default_args=DEFAULT_ARGS,
     tags=["ecommerce", "medallion", "dbt", "data-quality"],
@@ -90,19 +95,17 @@ def ecommerce_lakehouse():
         """Stand in for the extract step.
 
         In production this task would pull from the operational databases and
-        the payment provider's API. Here it synthesises the same six feeds so
-        the DAG is runnable by anyone who clones the repo.
+        the payment provider's API for the window the run covers. Here it
+        synthesises the same six feeds, seeded off ``ds``, so a backfilled run
+        regenerates exactly the slice that date would have produced.
         """
-        from src.config import raw_key
-        from src.generate_source_data import build_all
+        from src.generate_source_data import land
 
         storage = get_storage()
         storage.ensure_bucket()
 
-        frames = build_all()
-        for dataset, frame in frames.items():
-            storage.write_parquet(frame, raw_key(dataset, ds))
-            log.info("landed %-12s %7d rows", dataset, len(frame))
+        total = land(storage, ds)
+        log.info("landed %d rows for %s", total, ds)
         return ds
 
     @task
@@ -170,7 +173,7 @@ def ecommerce_lakehouse():
         log.info("loading into %s", warehouse.describe())
 
         models = read_layer(storage, "gold", gold.GOLD_MODELS, ingest_date)
-        row_counts = load_models(warehouse, models)
+        row_counts = load_models(warehouse, models, ingest_date)
 
         reports = reports_from_records(silver_result["reports"])
         load_quality_audit(warehouse, reports, run_id, ingest_date)

@@ -8,6 +8,7 @@ final as (
     select
         order_item_sk,
         order_item_id,
+        ingest_date,
         order_sk,
         order_id,
         customer_sk,

@@ -156,6 +156,37 @@ def test_gold_dimensions_are_one_row_per_entity(gold_models):
     assert not models["dim_products"]["product_sk"].duplicated().any()
 
 
+def test_dimensions_carry_no_fact_measures(gold_models):
+    """A dimension built from one partition cannot hold a lifetime measure."""
+    _, _, models = gold_models
+
+    forbidden = {"lifetime_order_count", "has_ordered", "units_sold", "times_ordered"}
+    assert not forbidden & set(models["dim_customers"].columns)
+    assert not forbidden & set(models["dim_products"].columns)
+
+
+def test_facts_carry_the_partition_column(gold_models):
+    from src.config import PARTITION_COLUMN
+
+    _, _, models = gold_models
+    for name in ("fct_orders", "fct_order_items"):
+        assert PARTITION_COLUMN in models[name].columns
+        assert models[name][PARTITION_COLUMN].unique().tolist() == ["2024-09-17"]
+
+
+def test_surrogate_keys_are_stable_across_frames():
+    """The same natural key must hash to the same surrogate key anywhere."""
+    import pandas as pd
+
+    from src.gold import _surrogate_key
+
+    a = _surrogate_key(pd.Series(["O1", "O2", "O3"]), "order")
+    b = _surrogate_key(pd.Series(["O3", "O1"]), "order")
+
+    assert a.iloc[0] == b.iloc[1]
+    assert a.iloc[2] == b.iloc[0]
+
+
 def test_gold_fact_grain_is_preserved(gold_models):
     _, silver_frames, models = gold_models
 
@@ -181,13 +212,18 @@ def test_gold_net_revenue_is_never_negative(gold_models):
     assert (models["fct_orders"]["net_revenue"] >= 0).all()
 
 
-def test_gold_date_dimension_is_dense(gold_models):
+def test_gold_date_dimension_is_dense_and_independent_of_the_facts(gold_models):
+    """dim_date spans its configured range, not whatever facts have landed."""
+    from src.config import CALENDAR
+
     _, _, models = gold_models
     dim_date = models["dim_date"]
 
     span = (dim_date["date_day"].max() - dim_date["date_day"].min()).days + 1
     assert len(dim_date) == span, "dim_date must have no gaps"
     assert not dim_date["date_sk"].duplicated().any()
+    assert str(dim_date["date_day"].min().date()) == CALENDAR.start
+    assert str(dim_date["date_day"].max().date()) == CALENDAR.end
 
 
 def test_gold_surrogate_keys_resolve(gold_models):

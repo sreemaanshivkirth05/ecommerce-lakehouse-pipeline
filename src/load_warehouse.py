@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from src.config import PARTITION_COLUMN, PARTITIONED_MODELS
 from src.quality.checks import QualityReport, combine
 
 log = logging.getLogger(__name__)
@@ -27,13 +28,52 @@ ANALYTICS_SCHEMA = "analytics"
 AUDIT_SCHEMA = "audit"
 OPS_SCHEMA = "ops"
 
+#: Dimensions that accumulate members, keyed by their natural key.
+#:
+#: These cannot be replaced wholesale. Each day's source snapshot quarantines a
+#: slightly different set of rows, so replacing with a later snapshot can drop
+#: a member that an earlier fact partition still references. Accumulating keeps
+#: every member ever seen addressable, which is what a dimension owes its
+#: facts. ``dim_date`` is absent deliberately: it is a static calendar with
+#: nothing to accumulate.
+ACCUMULATING_DIMENSIONS = {
+    "dim_customers": ("customer_id",),
+    "dim_products": ("product_id",),
+}
 
-def load_models(warehouse, models: dict[str, pd.DataFrame], schema: str = ANALYTICS_SCHEMA) -> dict[str, int]:
-    """Replace each Gold model in the warehouse, returning rows loaded."""
+
+def load_models(
+    warehouse,
+    models: dict[str, pd.DataFrame],
+    ingest_date: str,
+    schema: str = ANALYTICS_SCHEMA,
+) -> dict[str, int]:
+    """Load each Gold model by the rule appropriate to its kind.
+
+    Partitioned facts are merged one partition at a time, so rerunning a date
+    replaces exactly that date and leaves every other partition untouched.
+    Snapshot dimensions are replaced wholesale, because a snapshot *is* the
+    current state and there is nothing to accumulate.
+    """
     warehouse.ensure_schema(schema)
     loaded: dict[str, int] = {}
+
     for name, frame in models.items():
-        loaded[name] = warehouse.replace_table(frame, schema, name)
+        if name in PARTITIONED_MODELS:
+            loaded[name] = warehouse.merge_partition(
+                frame, schema, name, PARTITION_COLUMN, ingest_date
+            )
+        elif name in ACCUMULATING_DIMENSIONS:
+            loaded[name] = warehouse.upsert(
+                frame,
+                schema,
+                name,
+                key_columns=ACCUMULATING_DIMENSIONS[name],
+                watermark_column="snapshot_date",
+            )
+        else:
+            loaded[name] = warehouse.replace_table(frame, schema, name)
+
     return loaded
 
 

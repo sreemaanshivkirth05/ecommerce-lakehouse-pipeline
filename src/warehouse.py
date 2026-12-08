@@ -55,6 +55,36 @@ _SF_TYPES = {
 }
 
 
+def _records(frame: pd.DataFrame, columns: Sequence[str]) -> list[tuple]:
+    """Rows as tuples of plain Python values, ready for psycopg2.
+
+    pandas hands back numpy scalars (``numpy.int64``, ``numpy.bool_``), which
+    psycopg2 refuses to adapt, and three different spellings of missing
+    (``nan``, ``NaT``, ``pd.NA``), only one of which is SQL ``NULL``. Both get
+    normalised here rather than in each caller, because getting it wrong in
+    one place produces a confusing runtime error deep inside the driver.
+    """
+    if frame.empty:
+        return []
+
+    out: list[tuple] = []
+    for row in frame[list(columns)].itertuples(index=False, name=None):
+        converted = []
+        for value in row:
+            if value is None or value is pd.NaT or value is pd.NA:
+                converted.append(None)
+            elif isinstance(value, float) and value != value:  # NaN
+                converted.append(None)
+            elif isinstance(value, pd.Timestamp):
+                converted.append(value.to_pydatetime())
+            elif hasattr(value, "item"):  # any numpy scalar
+                converted.append(value.item())
+            else:
+                converted.append(value)
+        out.append(tuple(converted))
+    return out
+
+
 def _column_types(frame: pd.DataFrame, mapping: dict[str, str], fallback: str) -> dict[str, str]:
     out = {}
     for column, dtype in frame.dtypes.items():
@@ -187,11 +217,7 @@ class PostgresWarehouse:
         columns = list(types)
         column_sql = ", ".join(f'"{c}"' for c in columns)
 
-        # NaN/NaT are not valid SQL parameters; None is.
-        records = [
-            tuple(None if pd.isna(value) else value for value in row)
-            for row in frame[columns].itertuples(index=False, name=None)
-        ]
+        records = _records(frame, columns)
 
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
@@ -207,6 +233,127 @@ class PostgresWarehouse:
             )
 
         log.info("appended %d row(s) to %s.%s", len(records), schema, table)
+        return len(records)
+
+    def merge_partition(
+        self,
+        frame: pd.DataFrame,
+        schema: str,
+        table: str,
+        partition_column: str,
+        partition_value: str,
+    ) -> int:
+        """Replace one partition's rows, in a single transaction.
+
+        Delete-then-insert rather than an upsert on the primary key, because a
+        reprocessed day should *replace* its slice entirely — including rows
+        that have since disappeared upstream. An upsert would leave those
+        behind forever, so a cancelled order deleted at source would haunt the
+        warehouse indefinitely.
+
+        Both statements share one transaction, so a reader either sees the old
+        partition or the new one, never a half-deleted table.
+        """
+        from psycopg2.extras import execute_values
+
+        types = _column_types(frame, _PG_TYPES, "TEXT")
+        columns = list(types)
+        column_sql = ", ".join(f'"{c}"' for c in columns)
+
+        records = _records(frame, columns)
+
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            cur.execute(
+                f'CREATE TABLE IF NOT EXISTS "{schema}"."{table}" '
+                f"({', '.join(f'{chr(34)}{c}{chr(34)} {t}' for c, t in types.items())})"
+            )
+            cur.execute(
+                f'DELETE FROM "{schema}"."{table}" WHERE "{partition_column}" = %s',
+                (partition_value,),
+            )
+            deleted = cur.rowcount
+            if records:
+                execute_values(
+                    cur,
+                    f'INSERT INTO "{schema}"."{table}" ({column_sql}) VALUES %s',
+                    records,
+                    page_size=1000,
+                )
+
+        log.info(
+            "merged %s.%s partition %s=%s (-%d, +%d rows)",
+            schema, table, partition_column, partition_value, max(deleted, 0), len(records),
+        )
+        return len(records)
+
+    def upsert(
+        self,
+        frame: pd.DataFrame,
+        schema: str,
+        table: str,
+        key_columns: Sequence[str],
+        watermark_column: str | None = None,
+    ) -> int:
+        """Insert new members and update existing ones. Never deletes.
+
+        This is how a snapshot dimension has to be loaded once facts are
+        partitioned. Replacing it wholesale looks right and is not: each day's
+        source snapshot drops a slightly different set of rows to quarantine,
+        so replacing with day B's snapshot can remove a member that day A's
+        facts still reference. Accumulating means a member seen once stays
+        addressable forever, which is precisely what a dimension owes its
+        facts.
+
+        ``watermark_column`` makes attribute updates monotonic: a row is only
+        overwritten by one carrying an equal or later watermark. Without it,
+        reprocessing an old partition would quietly roll every customer's
+        attributes back to their historical values.
+        """
+        if frame.empty:
+            return 0
+
+        from psycopg2.extras import execute_values
+
+        types = _column_types(frame, _PG_TYPES, "TEXT")
+        columns = list(types)
+        keys = list(key_columns)
+        updatable = [c for c in columns if c not in keys]
+
+        column_sql = ", ".join(f'"{c}"' for c in columns)
+        key_sql = ", ".join(f'"{c}"' for c in keys)
+        set_sql = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in updatable)
+
+        guard = ""
+        if watermark_column and watermark_column in columns:
+            guard = (
+                f' WHERE "{table}"."{watermark_column}" '
+                f'<= EXCLUDED."{watermark_column}"'
+            )
+
+        records = _records(frame, columns)
+        index_name = f"{table}_{'_'.join(keys)}_uq"
+
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            cur.execute(
+                f'CREATE TABLE IF NOT EXISTS "{schema}"."{table}" '
+                f"({', '.join(f'{chr(34)}{c}{chr(34)} {t}' for c, t in types.items())})"
+            )
+            # ON CONFLICT needs a unique index on the conflict target.
+            cur.execute(
+                f'CREATE UNIQUE INDEX IF NOT EXISTS "{index_name}" '
+                f'ON "{schema}"."{table}" ({key_sql})'
+            )
+            execute_values(
+                cur,
+                f'INSERT INTO "{schema}"."{table}" ({column_sql}) VALUES %s '
+                f"ON CONFLICT ({key_sql}) DO UPDATE SET {set_sql}{guard}",
+                records,
+                page_size=1000,
+            )
+
+        log.info("upserted %d row(s) into %s.%s", len(records), schema, table)
         return len(records)
 
     def query(self, sql: str, params: Sequence[Any] | None = None) -> pd.DataFrame:
@@ -361,6 +508,114 @@ class SnowflakeWarehouse:
                 raise RuntimeError(f"write_pandas append failed for {schema}.{table}")
 
         log.info("appended %d row(s) to %s.%s", nrows, schema, table)
+        return nrows
+
+    def merge_partition(
+        self,
+        frame: pd.DataFrame,
+        schema: str,
+        table: str,
+        partition_column: str,
+        partition_value: str,
+    ) -> int:
+        """Replace one partition's rows. See the Postgres docstring for why
+        this deletes rather than upserting."""
+        from snowflake.connector.pandas_tools import write_pandas
+
+        staged = frame.copy()
+        staged.columns = [str(c).upper() for c in staged.columns]
+        types = _column_types(staged, _SF_TYPES, "VARCHAR")
+        columns = ", ".join(f"{c} {t}" for c, t in types.items())
+
+        with self.connect() as conn:
+            cur = conn.cursor()
+            cur.execute("BEGIN")
+            try:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+                cur.execute(f"CREATE TABLE IF NOT EXISTS {schema}.{table.upper()} ({columns})")
+                cur.execute(
+                    f"DELETE FROM {schema}.{table.upper()} "
+                    f"WHERE {partition_column.upper()} = %s",
+                    (partition_value,),
+                )
+                nrows = 0
+                if not staged.empty:
+                    success, _, nrows, _ = write_pandas(
+                        conn,
+                        staged,
+                        table.upper(),
+                        schema=schema,
+                        quote_identifiers=False,
+                        overwrite=False,
+                    )
+                    if not success:
+                        raise RuntimeError(f"write_pandas failed for {schema}.{table}")
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+        log.info(
+            "merged %s.%s partition %s=%s (+%d rows)",
+            schema, table, partition_column, partition_value, nrows,
+        )
+        return nrows
+
+    def upsert(
+        self,
+        frame: pd.DataFrame,
+        schema: str,
+        table: str,
+        key_columns: Sequence[str],
+        watermark_column: str | None = None,
+    ) -> int:
+        """Accumulating dimension load. See the Postgres docstring for why."""
+        if frame.empty:
+            return 0
+
+        from snowflake.connector.pandas_tools import write_pandas
+
+        staged = frame.copy()
+        staged.columns = [str(c).upper() for c in staged.columns]
+        types = _column_types(staged, _SF_TYPES, "VARCHAR")
+        columns = list(types)
+        keys = [c.upper() for c in key_columns]
+        updatable = [c for c in columns if c not in keys]
+
+        target = f"{schema}.{table.upper()}"
+        stage = f"{table.upper()}_STAGE"
+
+        on_clause = " AND ".join(f"t.{c} = s.{c}" for c in keys)
+        set_clause = ", ".join(f"t.{c} = s.{c}" for c in updatable)
+        insert_cols = ", ".join(columns)
+        insert_vals = ", ".join(f"s.{c}" for c in columns)
+
+        guard = ""
+        if watermark_column and watermark_column.upper() in columns:
+            guard = f" AND t.{watermark_column.upper()} <= s.{watermark_column.upper()}"
+
+        with self.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+            cur.execute(
+                f"CREATE TABLE IF NOT EXISTS {target} "
+                f"({', '.join(f'{c} {t}' for c, t in types.items())})"
+            )
+            cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {schema}.{stage} LIKE {target}")
+            success, _, nrows, _ = write_pandas(
+                conn, staged, stage, schema=schema, quote_identifiers=False, overwrite=False
+            )
+            if not success:
+                raise RuntimeError(f"write_pandas failed staging {target}")
+
+            cur.execute(
+                f"MERGE INTO {target} t USING {schema}.{stage} s ON {on_clause} "
+                f"WHEN MATCHED{guard} THEN UPDATE SET {set_clause} "
+                f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
+            )
+            cur.execute(f"DROP TABLE IF EXISTS {schema}.{stage}")
+
+        log.info("upserted %d row(s) into %s", nrows, target)
         return nrows
 
     def query(self, sql: str, params: Sequence[Any] | None = None) -> pd.DataFrame:

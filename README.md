@@ -1,9 +1,14 @@
 # E-Commerce Lakehouse Pipeline
 
-An end-to-end batch pipeline that ingests six e-commerce source feeds into object
-storage, refines them through Bronze / Silver / Gold layers, loads a conformed
-star schema into a warehouse, and builds analytics marts with dbt — orchestrated
-by Airflow and gated by data-quality checks at every boundary.
+An end-to-end **incremental** batch pipeline that ingests six e-commerce source
+feeds into object storage, refines them through Bronze / Silver / Gold layers,
+merges a conformed star schema into a warehouse one partition at a time, and
+builds analytics marts with dbt — orchestrated by Airflow and gated by
+data-quality checks at every boundary.
+
+Reruns are idempotent and backfills are order-independent: reprocessing a date
+replaces exactly that date, and running a range produces the same warehouse
+whichever order the days are processed in.
 
 The whole thing runs on a laptop with `docker compose up`. MinIO stands in for
 S3 and Postgres stands in for Snowflake, and the *same* DAG, transformation code
@@ -39,7 +44,7 @@ variables. No credentials are needed to run it or to read it.
 
 A single run processes **187,873 source rows** across six datasets and produces
 five warehouse models, with 96 quality-check results written to an audit table
-and 66 dbt tests over the output.
+and 68 dbt tests over the output.
 
 ```
 bronze   187,873 rows landed with lineage
@@ -78,14 +83,19 @@ make test
 
 ## The six source feeds
 
-| dataset | grain | rows | notable |
-|---|---|---:|---|
-| `customers` | one per customer | 12,090 | duplicate rows, null emails |
-| `products` | one per product | 2,000 | prices delivered as text, some with `$` |
-| `orders` | one per order | 40,000 | orphaned customer references |
-| `order_items` | one per line | 76,871 | line totals that don't reconcile |
-| `payments` | one per order | 40,000 | null amounts on captured payments |
-| `reviews` | one per review | 16,912 | ratings outside 1–5, an undeclared column |
+| dataset | kind | grain | rows/day | notable |
+|---|---|---|---:|---|
+| `customers` | snapshot | one per customer | ~8,300 | duplicate rows, null emails |
+| `products` | snapshot | one per product | 2,000 | prices as text, some with `$` |
+| `orders` | event | one per order | ~2,000 | orphaned customer references |
+| `order_items` | event | one per line | ~3,700 | line totals that don't reconcile |
+| `payments` | event | one per order | ~2,000 | null amounts on captured payments |
+| `reviews` | event | one per review | ~800 | ratings outside 1–5, undeclared column |
+
+Event feeds are a day's slice; dimension feeds are a full snapshot *as of* that
+day, which is how operational systems usually expose them. Customers appear as
+they sign up and a deterministic subset changes tier on known dates, so the
+dimension has real history rather than never moving.
 
 The generator emits that dirt on purpose. A pipeline whose checks never fire
 tells you nothing about whether they work, so roughly 1.5% of each feed arrives
@@ -126,6 +136,50 @@ Every check result is written to `audit.quality_checks` with its run id. One
 run's results are not very interesting; the same check's failure count over
 thirty runs is what tells you a source system changed.
 
+## Incremental loading
+
+Each run owns one partition. That makes three properties testable, and all
+three are tested:
+
+**Deterministic slices.** The generator seeds itself from the ingest date, so
+2024-09-17 always produces exactly the same rows. Reprocessing regenerates the
+slice rather than inventing a new one.
+
+**Partition-scoped merges.** Facts are loaded with `merge_partition`: delete
+the target partition, insert the new rows, one transaction. Delete-then-insert
+rather than an upsert on the primary key, because a reprocessed day should
+*replace* its slice — including rows that have since disappeared upstream. An
+upsert would leave a cancelled-and-deleted order in the warehouse forever.
+
+**Accumulating dimensions.** Dimensions are *not* replaced. Each day's source
+snapshot quarantines a slightly different ~1.5% of rows, so replacing with a
+later snapshot can drop a member an earlier fact partition still references.
+They are upserted on the natural key with a `snapshot_date` watermark, so a
+member seen once stays addressable forever and an old partition can never roll
+newer attributes backwards.
+
+That last one was not theory. Reprocessing one old date after a 14-day backfill
+produced 319 orphaned `customer_sk` values in `fct_orders` — the facts were
+right and the dimension had regressed underneath them. CI now reprocesses an
+older partition on every push and asserts the orphan count is zero.
+
+Surrogate keys are **hashed from the natural key**, not dense-ranked. A dense
+rank renumbers every row whenever the slice changes, so a reprocessed day would
+silently repoint its foreign keys at different rows.
+
+```bash
+make backfill START=2024-09-01 END=2024-09-14   # 14 partitions
+make pipeline INGEST_DATE=2024-09-03            # replaces exactly that day
+```
+
+Only `mart_daily_revenue` is an incremental dbt model: it is dense over the
+whole calendar and grows with it, while the others are small enough that a full
+rebuild is cheaper than the risk of incremental drift. It uses
+`delete+insert` on `date_sk` and recomputes the dates touched by partitions in
+a `lookback_days` window (default 7). Reprocessing something older than that
+needs `--full-refresh` — a real bound, stated in the model rather than left to
+be discovered.
+
 ## Layers
 
 **Bronze** applies no business logic and no casting. It is a faithful, replayable
@@ -157,7 +211,7 @@ Four marts sit on the star schema:
   next month against the same data gives the same answer
 - `mart_channel_performance` — monthly revenue and basket shape per channel
 
-**66 tests**: uniqueness, not-null, accepted values and relationships from
+**68 tests**: uniqueness, not-null, accepted values and relationships from
 `_sources.yml` and `_models.yml`, plus four singular tests. The one worth
 calling out is `assert_daily_revenue_ties_to_orders`, which reconciles the mart
 back to the fact it was built from — that's the test that catches a join
@@ -221,7 +275,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 59 tests; the 13 warehouse ones skip without a Postgres
+make test   # 80 tests; the 31 warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -270,14 +324,16 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  59 pytest tests
+tests/                  80 pytest tests
 ```
 
 ## Known limitations
 
-- **Full refresh, not incremental.** Every run rebuilds all layers. At this
-  volume that's the right trade — incremental logic adds failure modes it
-  doesn't yet buy anything for — but it would need partition-aware loads before
-  running at real scale.
+- **Dimensions are Type 1.** Attributes are overwritten in place, so a
+  customer's tier history is not queryable. The generator already produces
+  those changes; capturing them needs a Type 2 dimension.
+- **Reprocessing beyond the dbt lookback window needs `--full-refresh`.**
+  `mart_daily_revenue` only recomputes dates touched in the last
+  `lookback_days` of partitions.
 - **Source data is synthetic.** The feeds are generated, not extracted. The
   extract step is the one piece a real deployment would replace.

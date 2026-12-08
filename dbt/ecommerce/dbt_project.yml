@@ -19,9 +19,10 @@ vars:
   # the Python Gold stage and every dbt model agree on what "revenue" means.
   revenue_statuses: ["completed", "shipped"]
 
-  # Marts are rebuilt in full each run. The dataset is small enough that
-  # incremental logic would add failure modes without buying anything.
-  lookback_days: 0
+  # How far back an incremental run reprocesses, in ingest-date days. A
+  # reprocessed partition older than this window will not be picked up without
+  # a --full-refresh; 7 days is the usual trade between cost and safety.
+  lookback_days: 7
 
 models:
   ecommerce:

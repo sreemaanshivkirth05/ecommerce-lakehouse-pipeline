@@ -69,7 +69,7 @@ def run_pipeline(
     if not skip_warehouse:
         warehouse = get_warehouse()
         log.info("run %s | warehouse: %s", run_id, warehouse.describe())
-        load_models(warehouse, gold_models)
+        load_models(warehouse, gold_models, ingest_date)
         load_quality_audit(warehouse, reports, run_id, ingest_date)
         load_run_log(
             warehouse,
@@ -89,9 +89,36 @@ def run_pipeline(
     return row_counts
 
 
+def run_backfill(
+    start: str,
+    end: str,
+    *,
+    skip_warehouse: bool = False,
+    enforce_quality: bool = True,
+) -> dict[str, dict[str, int]]:
+    """Process a closed date range, oldest first.
+
+    Running forward matters: each day's dimension snapshot supersedes the last,
+    so processing out of order would leave the dimensions reflecting an earlier
+    date than the facts. The facts themselves are partition-scoped and would be
+    fine either way.
+    """
+    dates = [d.date().isoformat() for d in pd.date_range(start, end, freq="D")]
+    log.info("backfilling %d partition(s): %s -> %s", len(dates), dates[0], dates[-1])
+
+    results: dict[str, dict[str, int]] = {}
+    for day in dates:
+        results[day] = run_pipeline(
+            day, skip_warehouse=skip_warehouse, enforce_quality=enforce_quality
+        )
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the lakehouse pipeline end to end.")
-    parser.add_argument("--ingest-date", default=dt.date.today().isoformat())
+    parser.add_argument("--ingest-date", help="Single partition date (YYYY-MM-DD).")
+    parser.add_argument("--start", help="First date of a backfill range.")
+    parser.add_argument("--end", help="Last date of a backfill range, inclusive.")
     parser.add_argument(
         "--skip-warehouse",
         action="store_true",
@@ -111,11 +138,19 @@ def main() -> None:
     )
     log.info("storage backend=%s | warehouse backend=%s", STORAGE.backend, WAREHOUSE.backend)
 
-    run_pipeline(
-        args.ingest_date,
-        skip_warehouse=args.skip_warehouse,
-        enforce_quality=not args.no_enforce,
-    )
+    if args.start and args.end:
+        run_backfill(
+            args.start,
+            args.end,
+            skip_warehouse=args.skip_warehouse,
+            enforce_quality=not args.no_enforce,
+        )
+    else:
+        run_pipeline(
+            args.ingest_date or dt.date.today().isoformat(),
+            skip_warehouse=args.skip_warehouse,
+            enforce_quality=not args.no_enforce,
+        )
 
 
 if __name__ == "__main__":

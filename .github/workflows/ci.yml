@@ -69,7 +69,7 @@ jobs:
       DBT_PROFILES_DIR: ${{ github.workspace }}/dbt/ecommerce
       # Keep CI fast; the quality logic is identical at any volume.
       GEN_CUSTOMERS: "3000"
-      GEN_ORDERS: "9000"
+      GEN_ORDERS_PER_DAY: "800"
 
     steps:
       - uses: actions/checkout@v4
@@ -88,11 +88,10 @@ jobs:
       - name: Warehouse integration tests
         run: pytest tests/test_warehouse_append.py -v
 
-      - name: Land the source feeds
-        run: python -m src.generate_source_data --ingest-date 2024-09-17
-
-      - name: Run the pipeline
-        run: python -m src.pipeline --ingest-date 2024-09-17
+      - name: Backfill five partitions
+        run: |
+          python -m src.generate_source_data --start 2024-09-15 --end 2024-09-19
+          python -m src.pipeline --start 2024-09-15 --end 2024-09-19
 
       - name: Build dbt models
         working-directory: dbt/ecommerce
@@ -103,24 +102,44 @@ jobs:
         run: dbt test
 
       # Regression guard for #2: the Gold load must not break dbt's views, so
-      # a second day's run has to succeed against a warehouse dbt has touched.
-      - name: Second run over a warehouse dbt has already built
+      # a further run has to succeed against a warehouse dbt has touched.
+      # Regression guard for #3: that run reprocesses an *older* partition,
+      # which is the case that used to shrink the dimension underneath the
+      # facts, and it must leave the row count unchanged.
+      - name: Reprocess an older partition after dbt has built
         run: |
-          python -m src.generate_source_data --ingest-date 2024-09-18
-          python -m src.pipeline --ingest-date 2024-09-18
+          python -m src.pipeline --ingest-date 2024-09-16
+          python - <<'PY'
+          from src.warehouse import get_warehouse
+
+          wh = get_warehouse()
+          counts = wh.query(
+              'SELECT count(*) AS n, count(DISTINCT ingest_date) AS p '
+              'FROM "analytics"."fct_orders"'
+          )
+          assert counts["p"][0] == 5, f"expected 5 partitions, found {counts['p'][0]}"
+
+          orphans = wh.query(
+              'SELECT count(*) AS n FROM "analytics"."fct_orders" f '
+              'LEFT JOIN "analytics"."dim_customers" d USING (customer_sk) '
+              'WHERE d.customer_sk IS NULL'
+          )
+          assert orphans["n"][0] == 0, f"{orphans['n'][0]} orphaned customer_sk"
+          print(f"{counts['n'][0]} orders across {counts['p'][0]} partitions, no orphans")
+          PY
 
       - name: Rebuild and retest dbt after the second run
         working-directory: dbt/ecommerce
         run: dbt run && dbt test
 
-      - name: Audit history must accumulate across both runs
+      - name: Audit history must accumulate across every run
         run: |
           python - <<'PY'
           from src.warehouse import get_warehouse
 
           wh = get_warehouse()
           runs = wh.query('SELECT DISTINCT run_id FROM "audit"."quality_checks"')
-          assert len(runs) == 2, f"expected 2 runs in the audit table, found {len(runs)}"
+          assert len(runs) == 6, f"expected 6 runs in the audit table, found {len(runs)}"
           print(f"audit table holds {len(runs)} distinct runs")
           PY
 

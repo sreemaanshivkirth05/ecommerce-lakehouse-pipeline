@@ -33,15 +33,24 @@ def small_config():
     """A generator config small enough to keep the suite fast."""
     from src.config import GeneratorConfig
 
-    return GeneratorConfig(customers=400, products=120, orders=900, seed=7)
+    return GeneratorConfig(customer_pool=400, products=120, orders_per_day=300, seed=7)
+
+
+#: Partition every test generates unless it says otherwise.
+INGEST_DATE = "2024-09-17"
 
 
 @pytest.fixture()
-def frames(small_config):
-    """The six source feeds, generated once per test."""
+def ingest_date() -> str:
+    return INGEST_DATE
+
+
+@pytest.fixture()
+def frames(small_config, ingest_date):
+    """The six source feeds for one partition."""
     from src.generate_source_data import build_all
 
-    return build_all(small_config)
+    return build_all(ingest_date, small_config)
 
 
 @pytest.fixture()

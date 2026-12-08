@@ -19,7 +19,10 @@ sources:
             data_tests: [not_null]
 
       - name: dim_customers
-        description: One row per customer that survived Silver validation.
+        description: >
+          One row per customer, as of the most recent snapshot. Carries
+          attributes only; lifetime measures are computed in the marts from
+          the accumulated facts.
         columns:
           - name: customer_sk
             data_tests: [unique, not_null]
@@ -29,7 +32,9 @@ sources:
             data_tests: [not_null]
 
       - name: dim_products
-        description: One row per product, with margin and sales rollups.
+        description: >
+          One row per product, as of the most recent snapshot. Sales measures
+          live in mart_product_performance, not here.
         columns:
           - name: product_sk
             data_tests: [unique, not_null]
@@ -39,8 +44,13 @@ sources:
             data_tests: [not_null]
 
       - name: fct_orders
-        description: One row per order.
+        description: >
+          One row per order, partitioned by ingest_date. A rerun of a date
+          replaces exactly that partition.
         columns:
+          - name: ingest_date
+            description: Partition the row belongs to.
+            data_tests: [not_null]
           - name: order_sk
             data_tests: [unique, not_null]
           - name: order_id
@@ -65,8 +75,12 @@ sources:
             data_tests: [not_null]
 
       - name: fct_order_items
-        description: One row per order line - the lowest grain in the warehouse.
+        description: >
+          One row per order line, the lowest grain in the warehouse,
+          partitioned by ingest_date.
         columns:
+          - name: ingest_date
+            data_tests: [not_null]
           - name: order_item_sk
             data_tests: [unique, not_null]
           - name: order_sk

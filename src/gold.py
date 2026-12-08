@@ -3,30 +3,42 @@
 Gold turns the validated Silver feeds into dimensions and facts with surrogate
 keys and stable grain:
 
-===================  ====================================================
-model                grain
-===================  ====================================================
-dim_date             one row per calendar day spanned by the orders
-dim_customers        one row per customer
-dim_products         one row per product
-fct_orders           one row per order
-fct_order_items      one row per order line (the lowest grain fact)
-===================  ====================================================
+===================  ==========  ==================================================
+model                kind        grain
+===================  ==========  ==================================================
+dim_date             calendar    one row per day of the configured span
+dim_customers        snapshot    one row per customer, as of the ingest date
+dim_products         snapshot    one row per product, as of the ingest date
+fct_orders           partition   one row per order placed on the ingest date
+fct_order_items      partition   one row per order line on the ingest date
+===================  ==========  ==================================================
 
-Aggregations deliberately live in dbt rather than here. Anything that is a
-business definition - what counts as active, how net revenue is computed -
-belongs in version-controlled SQL that an analyst can read and change, not
-inside a Python transform.
+Facts carry an ``ingest_date`` column and are merged into the warehouse one
+partition at a time, so reprocessing a day replaces exactly that day.
+Dimensions are snapshots and are replaced wholesale.
+
+Two things deliberately do *not* live here:
+
+*Fact-derived rollups on dimensions.* An earlier version put
+``lifetime_order_count`` on ``dim_customers`` and ``units_sold`` on
+``dim_products``. Once the pipeline processes one day at a time, those values
+would be computed from a single day's orders and would be wrong. They belong
+in marts built over the accumulated facts, which is where dbt computes them.
+
+*Aggregation and business definitions.* What counts as recognised revenue or a
+churned customer is version-controlled SQL an analyst can read, not a Python
+transform.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 
 import numpy as np
 import pandas as pd
 
-from src.config import GOLD, layer_key
+from src.config import CALENDAR, GOLD, PARTITION_COLUMN, layer_key
 from src.storage import Storage
 
 log = logging.getLogger(__name__)
@@ -39,22 +51,40 @@ GOLD_MODELS = (
     "fct_order_items",
 )
 
+#: Models partitioned by ingest date; the rest are snapshots.
+PARTITIONED = ("fct_orders", "fct_order_items")
+SNAPSHOTS = ("dim_date", "dim_customers", "dim_products")
+
 #: Order statuses that contribute to recognised revenue.
 REVENUE_STATUSES = ("completed", "shipped")
 
 
 def _surrogate_key(series: pd.Series, prefix: str) -> pd.Series:
-    """Dense integer surrogate key, stable for a given set of natural keys."""
-    codes = pd.Categorical(series.astype("string")).codes.astype("int64") + 1
-    return pd.Series(codes, index=series.index, name=f"{prefix}_sk")
+    """Deterministic surrogate key derived from the natural key.
+
+    Hashing rather than dense-ranking is what makes this safe under
+    partitioned loads: the key for ``O20240917000001`` is the same whichever
+    partition is being processed and whatever else is in the frame. A dense
+    rank would renumber every row whenever the slice changed, so a reprocessed
+    day would silently repoint its foreign keys at different rows.
+    """
+    salted = (prefix + ":" + series.astype("string").fillna("")).to_numpy()
+    # 63-bit positive integers: inside BIGINT and NUMBER(38,0) on both targets.
+    keys = [
+        int.from_bytes(hashlib.blake2b(str(s).encode(), digest_size=8).digest(), "big") >> 1
+        for s in salted
+    ]
+    return pd.Series(keys, index=series.index, dtype="int64", name=f"{prefix}_sk")
 
 
-def build_dim_date(orders: pd.DataFrame) -> pd.DataFrame:
-    ordered_at = pd.to_datetime(orders["ordered_at"], errors="coerce").dropna()
-    if ordered_at.empty:
-        return pd.DataFrame(columns=["date_sk", "date_day"])
+def build_dim_date(calendar=CALENDAR) -> pd.DataFrame:
+    """Calendar dimension over a fixed configured span.
 
-    days = pd.date_range(ordered_at.min().normalize(), ordered_at.max().normalize(), freq="D")
+    Deriving the span from whatever facts had landed would make the dimension's
+    contents depend on which partitions had been processed, so a backfill would
+    change it and every mart built from it would change too.
+    """
+    days = pd.date_range(calendar.start, calendar.end, freq="D")
     frame = pd.DataFrame({"date_day": days})
     frame["date_sk"] = frame["date_day"].dt.strftime("%Y%m%d").astype("int64")
     frame["year"] = frame["date_day"].dt.year
@@ -75,39 +105,31 @@ def build_dim_date(orders: pd.DataFrame) -> pd.DataFrame:
     ]
 
 
-def build_dim_customers(customers: pd.DataFrame, orders: pd.DataFrame) -> pd.DataFrame:
+def build_dim_customers(customers: pd.DataFrame, ingest_date: str) -> pd.DataFrame:
+    """Customer attributes as of the ingest date.
+
+    Carries no order history: with one day's orders in scope, any lifetime
+    measure computed here would be wrong.
+    """
     frame = customers.copy()
     frame["customer_sk"] = _surrogate_key(frame["customer_id"], "customer")
-
-    activity = (
-        orders.groupby("customer_id")
-        .agg(
-            first_order_at=("ordered_at", "min"),
-            latest_order_at=("ordered_at", "max"),
-            lifetime_order_count=("order_id", "nunique"),
-        )
-        .reset_index()
-    )
-
-    frame = frame.merge(activity, on="customer_id", how="left")
-    frame["lifetime_order_count"] = frame["lifetime_order_count"].fillna(0).astype("int64")
-    frame["has_ordered"] = frame["lifetime_order_count"] > 0
     frame["signup_date"] = pd.to_datetime(frame["signup_date"], errors="coerce")
-    frame["days_since_signup"] = (
-        pd.Timestamp.now().normalize() - frame["signup_date"]
-    ).dt.days
+
+    as_of = pd.Timestamp(ingest_date)
+    frame["snapshot_date"] = as_of
+    frame["days_since_signup"] = (as_of - frame["signup_date"]).dt.days
 
     return frame[
         [
             "customer_sk", "customer_id", "email", "full_name", "country",
-            "signup_date", "days_since_signup", "marketing_opt_in",
-            "lifetime_value_tier", "first_order_at", "latest_order_at",
-            "lifetime_order_count", "has_ordered",
+            "signup_date", "snapshot_date", "days_since_signup",
+            "marketing_opt_in", "lifetime_value_tier",
         ]
     ]
 
 
-def build_dim_products(products: pd.DataFrame, order_items: pd.DataFrame) -> pd.DataFrame:
+def build_dim_products(products: pd.DataFrame, ingest_date: str) -> pd.DataFrame:
+    """Product attributes as of the ingest date, with list margin."""
     frame = products.copy()
     frame["product_sk"] = _surrogate_key(frame["product_id"], "product")
 
@@ -118,23 +140,12 @@ def build_dim_products(products: pd.DataFrame, order_items: pd.DataFrame) -> pd.
         ((frame["list_price"] - frame["unit_cost"]) / frame["list_price"] * 100).round(2),
         np.nan,
     )
-
-    sold = (
-        order_items.groupby("product_id")
-        .agg(
-            units_sold=("quantity", "sum"),
-            times_ordered=("order_item_id", "count"),
-        )
-        .reset_index()
-    )
-    frame = frame.merge(sold, on="product_id", how="left")
-    frame["units_sold"] = frame["units_sold"].fillna(0).astype("int64")
-    frame["times_ordered"] = frame["times_ordered"].fillna(0).astype("int64")
+    frame["snapshot_date"] = pd.Timestamp(ingest_date)
 
     return frame[
         [
             "product_sk", "product_id", "product_name", "category", "unit_cost",
-            "list_price", "gross_margin_pct", "is_active", "units_sold", "times_ordered",
+            "list_price", "gross_margin_pct", "is_active", "snapshot_date",
         ]
     ]
 
@@ -143,7 +154,7 @@ def build_fct_orders(
     orders: pd.DataFrame,
     order_items: pd.DataFrame,
     payments: pd.DataFrame,
-    dim_customers: pd.DataFrame,
+    ingest_date: str,
 ) -> pd.DataFrame:
     frame = orders.copy()
     frame["ordered_at"] = pd.to_datetime(frame["ordered_at"], errors="coerce")
@@ -171,10 +182,8 @@ def build_fct_orders(
         .reset_index()
     )
 
-    frame = (
-        frame.merge(item_rollup, on="order_id", how="left")
-        .merge(payment_rollup, on="order_id", how="left")
-        .merge(dim_customers[["customer_id", "customer_sk"]], on="customer_id", how="left")
+    frame = frame.merge(item_rollup, on="order_id", how="left").merge(
+        payment_rollup, on="order_id", how="left"
     )
 
     for column in ("gross_item_revenue", "captured_amount"):
@@ -191,6 +200,8 @@ def build_fct_orders(
     frame["is_revenue_recognised"] = frame["status"].astype("string").isin(REVENUE_STATUSES)
     frame["date_sk"] = frame["ordered_at"].dt.strftime("%Y%m%d").astype("Int64")
     frame["order_sk"] = _surrogate_key(frame["order_id"], "order")
+    frame["customer_sk"] = _surrogate_key(frame["customer_id"], "customer")
+    frame[PARTITION_COLUMN] = ingest_date
 
     return frame[
         [
@@ -198,7 +209,7 @@ def build_fct_orders(
             "ordered_at", "channel", "status", "shipping_country", "line_count",
             "distinct_products", "total_units", "gross_item_revenue",
             "discount_amount", "net_revenue", "captured_amount", "payment_count",
-            "is_revenue_recognised",
+            "is_revenue_recognised", PARTITION_COLUMN,
         ]
     ]
 
@@ -207,6 +218,7 @@ def build_fct_order_items(
     order_items: pd.DataFrame,
     fct_orders: pd.DataFrame,
     dim_products: pd.DataFrame,
+    ingest_date: str,
 ) -> pd.DataFrame:
     frame = order_items.copy()
     frame["quantity"] = pd.to_numeric(frame["quantity"], errors="coerce").fillna(0).astype("int64")
@@ -230,13 +242,14 @@ def build_fct_order_items(
     frame["line_cost"] = (frame["unit_cost"] * frame["quantity"]).round(2)
     frame["line_margin"] = (frame["line_total"] - frame["line_cost"]).round(2)
     frame["order_item_sk"] = _surrogate_key(frame["order_item_id"], "order_item")
+    frame[PARTITION_COLUMN] = ingest_date
 
     return frame[
         [
             "order_item_sk", "order_item_id", "order_sk", "order_id", "customer_sk",
             "product_sk", "product_id", "category", "date_sk", "ordered_at",
             "channel", "status", "quantity", "unit_price", "line_total",
-            "line_cost", "line_margin", "is_revenue_recognised",
+            "line_cost", "line_margin", "is_revenue_recognised", PARTITION_COLUMN,
         ]
     ]
 
@@ -246,19 +259,21 @@ def run(
     silver: dict[str, pd.DataFrame],
     ingest_date: str,
 ) -> dict[str, pd.DataFrame]:
-    """Build every Gold model from the validated Silver layer."""
+    """Build every Gold model for one partition."""
     required = {"customers", "products", "orders", "order_items", "payments"}
     missing = required - silver.keys()
     if missing:
         raise KeyError(f"gold needs silver datasets {sorted(missing)}")
 
-    dim_date = build_dim_date(silver["orders"])
-    dim_customers = build_dim_customers(silver["customers"], silver["orders"])
-    dim_products = build_dim_products(silver["products"], silver["order_items"])
+    dim_date = build_dim_date()
+    dim_customers = build_dim_customers(silver["customers"], ingest_date)
+    dim_products = build_dim_products(silver["products"], ingest_date)
     fct_orders = build_fct_orders(
-        silver["orders"], silver["order_items"], silver["payments"], dim_customers
+        silver["orders"], silver["order_items"], silver["payments"], ingest_date
     )
-    fct_order_items = build_fct_order_items(silver["order_items"], fct_orders, dim_products)
+    fct_order_items = build_fct_order_items(
+        silver["order_items"], fct_orders, dim_products, ingest_date
+    )
 
     models = {
         "dim_date": dim_date,

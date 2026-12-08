@@ -9,6 +9,7 @@ final as (
     select
         order_sk,
         order_id,
+        ingest_date,
         customer_sk,
         customer_id,
         date_sk,

@@ -89,20 +89,36 @@ class WarehouseConfig:
 
 @dataclass(frozen=True)
 class GeneratorConfig:
-    """Row counts for the synthetic source systems.
+    """Shape of the synthetic source systems.
 
-    Defaults produce ~132K rows across the six datasets, which is enough to make
-    partition pruning, duplicate handling and referential-integrity failures
-    behave like they would on a real feed.
+    The event feeds (orders, order_items, payments, reviews) are produced one
+    **day at a time**: a given ``ingest_date`` always yields the same rows, and
+    different dates yield different rows. That is what makes reprocessing
+    idempotent and backfill meaningful.
+
+    The dimension feeds (customers, products) are full snapshots *as of* the
+    ingest date, which is how operational systems usually expose them. Customer
+    tiers change on deterministic dates so there is real history for the
+    Type 2 dimension to capture.
     """
 
-    customers: int = field(default_factory=lambda: _env_int("GEN_CUSTOMERS", 12_000))
+    #: Size of the whole customer pool. A given day's snapshot contains the
+    #: subset that had signed up by then, so the dimension grows over time.
+    customer_pool: int = field(default_factory=lambda: _env_int("GEN_CUSTOMERS", 12_000))
     products: int = field(default_factory=lambda: _env_int("GEN_PRODUCTS", 2_000))
-    orders: int = field(default_factory=lambda: _env_int("GEN_ORDERS", 40_000))
+
+    #: Orders placed on a single day.
+    orders_per_day: int = field(default_factory=lambda: _env_int("GEN_ORDERS_PER_DAY", 2_000))
+
     order_items_per_order: float = 1.75
     payments_per_order: float = 1.02
     reviews_rate: float = 0.22
     seed: int = field(default_factory=lambda: _env_int("GEN_SEED", 20240917))
+
+    #: First possible signup. Customers are spread between here and
+    #: ``signup_window_days`` later.
+    signup_start: str = field(default_factory=lambda: _env("GEN_SIGNUP_START", "2023-01-01"))
+    signup_window_days: int = field(default_factory=lambda: _env_int("GEN_SIGNUP_WINDOW_DAYS", 900))
 
     #: Share of rows deliberately emitted dirty, so the quality gates have
     #: something real to catch rather than always passing on clean input.
@@ -111,9 +127,32 @@ class GeneratorConfig:
     )
 
 
+@dataclass(frozen=True)
+class CalendarConfig:
+    """Span of the date dimension.
+
+    A date dimension is normally pre-populated for a fixed range rather than
+    derived from whatever facts happen to have landed. Deriving it would make
+    its contents depend on which partitions had been processed, which is
+    exactly the kind of hidden coupling that breaks a backfill.
+    """
+
+    start: str = field(default_factory=lambda: _env("DIM_DATE_START", "2023-01-01"))
+    end: str = field(default_factory=lambda: _env("DIM_DATE_END", "2026-12-31"))
+
+
 STORAGE = StorageConfig()
 WAREHOUSE = WarehouseConfig()
 GENERATOR = GeneratorConfig()
+CALENDAR = CalendarConfig()
+
+#: Column carrying the partition a row belongs to, in Gold and in the
+#: warehouse. Facts are merged one partition at a time on this column.
+PARTITION_COLUMN = "ingest_date"
+
+#: Gold models that are partitioned facts. Everything else is a snapshot
+#: dimension, replaced wholesale on each run.
+PARTITIONED_MODELS = ("fct_orders", "fct_order_items")
 
 
 def raw_key(dataset: str, ingest_date: str, part: str = "part-0000.parquet") -> str:
