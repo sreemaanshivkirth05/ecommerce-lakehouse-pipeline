@@ -385,6 +385,67 @@ accepting a threshold change, without recomputing Silver.
 **`dbt test` is separate from `dbt run`.** A failed test leaves the built tables
 in place for inspection rather than rolling back work that may be fine.
 
+## Monitoring
+
+Within-run validation answers "is this partition well-formed". Three failures
+pass every check in the suite because all three are comparisons against
+history — which is what the `audit` and `ops` tables were accumulating for.
+
+`ecommerce_monitoring` runs hourly, on its own schedule. Separate from the
+pipeline DAG on purpose: **a monitor that only runs when the pipeline runs
+cannot detect the pipeline not running**, and that failure is invisible from
+inside the warehouse, because every table is still there and every row still
+valid.
+
+| monitor | catches | default |
+|---|---|---|
+| freshness | the pipeline silently stopped | 26h SLA |
+| volume | a partition that arrived short | ±40% of trailing median |
+| drift | a check failing more than it used to | +2pp over trailing median |
+
+Three tasks rather than one, so the Airflow UI says which SLA broke without
+anyone opening a log.
+
+### Shown working
+
+A partition arriving at a third of its usual size. Every row in it is valid, so
+every row-level check passes:
+
+```
+[BREACH] volume     fct_orders        690 rows vs median 1,969 over 7 run(s) (-65.0%)
+[BREACH] volume     fct_order_items 1,281 rows vs median 3,740 over 7 run(s) (-65.7%)
+```
+
+A feed degrading from ~3% quarantined to ~6%. The pipeline **succeeds** — the
+absolute gate is 8% and nothing has crossed it:
+
+```
+[BREACH] drift  order_items.quarantine_rate     5.83% vs median 3.12% (+2.70pp)
+[BREACH] drift  reviews.quarantine_rate         6.30% vs median 2.97% (+3.33pp)
+[BREACH] drift  payments.revenue_payment_match  4.57% vs median 1.98% (+2.59pp)
+```
+
+That is the gap drift exists to close. An absolute threshold is chosen for the
+healthy case and then never revisited; a feed can degrade most of the way to it
+and still look fine every single night.
+
+The baseline is a **median, not a mean**. One freak day should not move the
+baseline it is about to be judged against — with a mean, a single 10x partition
+raises the bar so far that the next normal day looks like a collapse, and two
+bad days in a row start looking like the new normal.
+
+Findings are written to `ops.monitor_findings` for the same reason check
+results are written to `audit`: one day's findings are weak evidence, and the
+same finding recurring all week is not. The recording task uses
+`trigger_rule="all_done"`, because the findings from a breached SLA are the
+ones most worth keeping and a task that only ran on success would drop exactly
+those.
+
+```bash
+python -c "from src import monitoring; from src.warehouse import get_warehouse; \
+           print(monitoring.run(get_warehouse()).render())"
+```
+
 ## Swapping in AWS and Snowflake
 
 The pipeline talks to adapters, never to a vendor SDK, so the switch is
@@ -414,7 +475,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 122 tests; the warehouse ones skip without a Postgres
+make test   # 146 tests; the warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -455,7 +516,7 @@ the matrix keeps them honest.
 ## Layout
 
 ```
-dags/           Airflow DAG
+dags/           pipeline DAG and monitoring DAG
 src/
   config.py             env-driven configuration, lake key layout
   storage.py            S3 / MinIO / local adapters
@@ -465,6 +526,7 @@ src/
   load_warehouse.py     analytics, audit and ops loads
   scd2.py               Type 2 dimension planning and loading
   keys.py               surrogate key derivation, shared by both engines
+  monitoring.py         freshness, volume and drift over the history tables
   gold_duckdb.py        out-of-core execution engine for the Gold stage
   quality/
     contracts.py        per-dataset schema contracts
@@ -475,7 +537,7 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  122 pytest tests
+tests/                  146 pytest tests
 ```
 
 ## Known limitations
@@ -487,5 +549,8 @@ tests/                  122 pytest tests
 - **Reprocessing beyond the dbt lookback window needs `--full-refresh`.**
   `mart_daily_revenue` only recomputes dates touched in the last
   `lookback_days` of partitions.
+- **Monitoring findings are not routed anywhere.** A breach fails its Airflow
+  task and is recorded; wiring that to Slack or PagerDuty is deployment
+  configuration this repo deliberately leaves out.
 - **Source data is synthetic.** The feeds are generated, not extracted. The
   extract step is the one piece a real deployment would replace.

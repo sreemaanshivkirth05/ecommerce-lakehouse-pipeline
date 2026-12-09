@@ -142,6 +142,22 @@ jobs:
         working-directory: dbt/ecommerce
         run: dbt run && dbt test
 
+      - name: Monitoring must read the accumulated history
+        run: |
+          python - <<'PY'
+          from src import monitoring
+          from src.warehouse import get_warehouse
+
+          report = monitoring.run(get_warehouse(), persist=True)
+          print(report.render())
+
+          kinds = {f.kind for f in report.findings}
+          assert "freshness" in kinds, "freshness produced no finding"
+          assert report.findings, "monitoring found nothing to report"
+          assert report.ok, f"unexpected breach on healthy data: {report.breaches}"
+          print(report.summary())
+          PY
+
       - name: Audit history must accumulate across every run
         run: |
           python - <<'PY'
@@ -186,6 +202,9 @@ jobs:
                   print(f"::error file={path}::{error}")
               sys.exit(1)
 
-          dag = bag.dags["ecommerce_lakehouse"]
-          print(f"parsed {len(bag.dags)} DAG(s), {len(dag.tasks)} task(s)")
+          expected = {"ecommerce_lakehouse", "ecommerce_monitoring"}
+          missing = expected - set(bag.dags)
+          assert not missing, f"missing DAG(s): {missing}"
+          for dag_id in sorted(bag.dags):
+              print(f"{dag_id}: {len(bag.dags[dag_id].tasks)} task(s)")
           PY
