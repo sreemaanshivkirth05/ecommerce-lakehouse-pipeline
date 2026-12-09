@@ -70,6 +70,14 @@ dbt-docs: ## Generate and serve the dbt documentation site
 test: ## Run the Python test suite
 	STORAGE_BACKEND=local python -m pytest tests/ -v
 
+.PHONY: bench
+bench: ## Benchmark the pipeline stages
+	STORAGE_BACKEND=local python -m scripts.benchmark --scales 2000 50000 250000
+
+.PHONY: bench-engines
+bench-engines: ## Compare the Gold engines on time and peak memory
+	STORAGE_BACKEND=local python -m scripts.compare_engines --scale 500000
+
 .PHONY: lint
 lint: ## Lint with ruff
 	ruff check src/ dags/ tests/

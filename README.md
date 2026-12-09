@@ -284,6 +284,83 @@ Generic tests (`accepted_range`, `unique_combination_of_columns`) are defined
 locally in `macros/` rather than pulled from `dbt_utils`, so `dbt deps` — and
 network access at clone time — stays off the critical path.
 
+## Performance
+
+Measured, not asserted. `scripts/benchmark.py` times each stage separately,
+because a single end-to-end number says nothing about what to fix.
+
+The first run contradicted the obvious guess. Joins look like the expensive
+part, so Gold was the assumed bottleneck. It was not:
+
+```
+50,000 orders/partition — 2.69s total
+  stage        seconds   share       rows     rows/s
+  generate       0.205    7.6%    236,517  1,151,951
+  bronze         0.181    6.7%    236,517  1,309,854
+  silver         1.791   66.6%    231,183    129,084     <-- here
+  gold           0.512   19.0%    162,940    318,274
+```
+
+Profiling inside Silver found two things. Referential integrity built a Python
+`set` of every parent key, then `isin` against it — handing pandas the column
+directly lets it build the hash table in C. And `quarantine` recomputed every
+mask the checks had just computed, so each foreign-key scan ran twice. Now they
+run once and the report and the split share the result:
+
+```
+50,000 orders/partition — 1.82s total   (-32%)
+  silver         0.997   54.7%    231,183    231,966   (-44%, +80% throughput)
+```
+
+### Where it breaks
+
+Throughput holds flat from 12k to 4.7M rows — ~240k rows/s through Silver,
+~360k through Gold. Time scales linearly. **Memory does not stay free**: peak
+RSS runs at roughly 800 bytes per source row, so the ceiling is memory, not CPU.
+
+That is the case for a second execution engine, and the reason matters: not
+"DuckDB is faster" but "pandas must hold the partition in memory and DuckDB
+does not". `scripts/compare_engines.py` measures the Gold stage with each
+engine in its own subprocess:
+
+| source rows | pandas | DuckDB | DuckDB streaming |
+|---:|---:|---:|---:|
+| 1.2M | 658 MB / 3.3s | 896 MB / 2.0s | **523 MB / 1.3s** |
+| 2.3M | 1,133 MB / 5.6s | 1,515 MB / 4.1s | **741 MB / 2.7s** |
+| 4.7M | 1,889 MB / 10.5s | 2,686 MB / 6.6s | **1,084 MB / 3.6s** |
+
+The middle column is the interesting one. DuckDB that ends in `.df()` uses
+*more* memory than pandas — it pays for both the engine's buffers and the
+materialised DataFrame. Only `run_streaming`, which writes Parquet with
+`COPY ... TO` and never brings a row into Python, wins on both, and its margin
+widens with volume (-21%, -35%, -43%).
+
+Getting that measurement right took a second attempt. The first harness built
+the data in the parent process and forked a child per engine; `ru_maxrss` is a
+high-water mark that a forked child inherits, so all three engines reported the
+parent's peak and looked identical. Every measured step now runs in its own
+subprocess and the parent peaks at 16 MB.
+
+### So when would you reach for Spark
+
+Extrapolating the streaming engine at ~230 bytes per source row, a 16 GB
+worker handles roughly 70M rows per partition. Below that, this is the cheaper
+design: one process, no cluster, no shuffle. Above it — or when partitions
+must be processed concurrently across machines — distributed compute starts
+paying for its own complexity.
+
+The pandas engine remains the default. `tests/test_gold_engines.py` asserts the
+two produce identical output *including surrogate keys*, which is what makes
+keeping both defensible rather than a liability. The keys agree because both
+derive them through `src/keys.py`: MD5 of the natural key, low 63 bits, chosen
+because DuckDB's `md5_number` is the digest read little-endian and Python can
+reproduce it exactly.
+
+```bash
+python -m scripts.benchmark --scales 2000 50000 250000
+python -m scripts.compare_engines --scale 500000
+```
+
 ## Orchestration
 
 ```
@@ -337,7 +414,7 @@ neutral.
 ## Tests
 
 ```bash
-make test   # 104 tests; the warehouse ones skip without a Postgres
+make test   # 122 tests; the warehouse ones skip without a Postgres
 ```
 
 The suite is written to be non-vacuous: most tests take a valid frame, break
@@ -387,6 +464,8 @@ src/
   bronze.py  silver.py  gold.py
   load_warehouse.py     analytics, audit and ops loads
   scd2.py               Type 2 dimension planning and loading
+  keys.py               surrogate key derivation, shared by both engines
+  gold_duckdb.py        out-of-core execution engine for the Gold stage
   quality/
     contracts.py        per-dataset schema contracts
     checks.py           the seven check families
@@ -396,7 +475,7 @@ dbt/ecommerce/
   models/marts/         four marts
   macros/               local generic tests, dialect shims
   tests/                four singular tests
-tests/                  104 pytest tests
+tests/                  122 pytest tests
 ```
 
 ## Known limitations

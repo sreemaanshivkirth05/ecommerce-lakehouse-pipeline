@@ -39,10 +39,9 @@ from src.quality.checks import (
     ERROR,
     CheckResult,
     QualityReport,
-    quarantine,
+    evaluate,
     revenue_mismatch_mask,
     revenue_reconciliation,
-    run_contract_checks,
 )
 from src.quality.contracts import Contract, get_contract
 from src.storage import Storage
@@ -158,9 +157,7 @@ def process_dataset(
         name: parents[name] for name in PARENT_MAP.get(dataset, ()) if name in parents
     }
 
-    report = run_contract_checks(conformed, contract, relevant_parents)
-
-    clean, rejected = quarantine(conformed, contract, relevant_parents)
+    report, clean, rejected = evaluate(conformed, contract, relevant_parents)
     clean, business_rejects = _business_quarantine(dataset, clean)
     if len(business_rejects):
         rejected = pd.concat([rejected, business_rejects], ignore_index=True)

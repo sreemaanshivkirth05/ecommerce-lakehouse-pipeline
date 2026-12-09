@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+from src.keys import surrogate_key
+
 log = logging.getLogger(__name__)
 
 #: Attributes whose changes create a new version.
@@ -72,13 +74,18 @@ def attribute_hash(frame: pd.DataFrame, columns=TRACKED_ATTRIBUTES) -> pd.Series
 
 
 def _version_key(customer_id: str, valid_from: str) -> int:
-    raw = f"customer_version:{customer_id}:{valid_from}"
-    return int.from_bytes(hashlib.blake2b(raw.encode(), digest_size=8).digest(), "big") >> 1
+    """Key for one *version* of a customer."""
+    return surrogate_key("customer_version", f"{customer_id}:{valid_from}")
 
 
 def _durable_key(customer_id: str) -> int:
-    raw = f"customer:{customer_id}"
-    return int.from_bytes(hashlib.blake2b(raw.encode(), digest_size=8).digest(), "big") >> 1
+    """Key for the customer themselves.
+
+    Must agree with the customer_sk that gold writes onto the facts, or the
+    join between them silently returns nothing. Both now go through
+    src.keys.surrogate_key, and a test holds them together.
+    """
+    return surrogate_key("customer", customer_id)
 
 
 @dataclass

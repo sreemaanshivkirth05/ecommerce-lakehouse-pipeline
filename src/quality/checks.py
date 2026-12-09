@@ -239,6 +239,19 @@ def range_checks(frame: pd.DataFrame, contract: Contract) -> list[CheckResult]:
     return results
 
 
+def _orphan_mask(frame: pd.DataFrame, column: str, parent: pd.DataFrame, parent_column: str):
+    """Rows whose foreign key has no match in the parent.
+
+    ``isin`` against the parent Series directly, not against a Python ``set``.
+    Building the set costs a full pass in interpreted Python and then throws
+    the result away each time it is needed; handing pandas the column lets it
+    build the hash table in C. On the six feeds this was the single largest
+    cost in the Silver stage.
+    """
+    child = frame[column]
+    return child.notna() & ~child.isin(parent[parent_column].dropna())
+
+
 def referential_integrity_checks(
     frame: pd.DataFrame,
     contract: Contract,
@@ -256,9 +269,7 @@ def referential_integrity_checks(
             )
             continue
 
-        valid = set(parent[fk.references_column].dropna().unique())
-        child = frame[fk.column]
-        bad = child.notna() & ~child.isin(valid)
+        bad = _orphan_mask(frame, fk.column, parent, fk.references_column)
         failed = int(bad.sum())
         results.append(
             CheckResult(
@@ -473,9 +484,10 @@ def quarantine(
         for fk in contract.foreign_keys:
             parent = parents.get(fk.references_dataset)
             if fk.column in frame.columns and parent is not None:
-                valid = set(parent[fk.references_column].dropna().unique())
-                child = frame[fk.column]
-                mark(child.notna() & ~child.isin(valid), f"orphan_{fk.column}")
+                mark(
+                    _orphan_mask(frame, fk.column, parent, fk.references_column),
+                    f"orphan_{fk.column}",
+                )
 
     clean = frame.loc[~bad].copy()
     rejected = frame.loc[bad].copy()
@@ -483,6 +495,123 @@ def quarantine(
         rejected["quarantine_reason"] = reasons.loc[bad]
 
     return clean, rejected
+
+
+def evaluate(
+    frame: pd.DataFrame,
+    contract: Contract,
+    parents: Mapping[str, pd.DataFrame] | None = None,
+) -> tuple[QualityReport, pd.DataFrame, pd.DataFrame]:
+    """Check and split in one pass.
+
+    ``run_contract_checks`` followed by ``quarantine`` evaluates every rule
+    twice — the foreign-key scan in particular, which was the most expensive
+    thing in the Silver stage. The masks are the same both times, so this
+    computes each once, builds the report from it, and reuses it to split the
+    frame.
+
+    The two older functions remain: they are the readable, single-purpose form
+    and the tests exercise the rules through them. This is the path the
+    pipeline takes.
+    """
+    report = QualityReport(dataset=contract.dataset)
+    report.add(schema_drift_check(frame, contract))
+
+    total = len(frame)
+    bad = pd.Series(False, index=frame.index)
+    reasons = pd.Series("", index=frame.index, dtype=object)
+
+    def record(mask: pd.Series, reason: str) -> None:
+        nonlocal bad, reasons
+        mask = mask.reindex(frame.index, fill_value=False)
+        reasons = reasons.where(~(mask & (reasons == "")), reason)
+        bad = bad | mask
+
+    # NOT NULL
+    for column in contract.not_null:
+        if column not in frame.columns:
+            continue
+        mask = frame[column].isna()
+        failed = int(mask.sum())
+        report.add(
+            CheckResult(
+                dataset=contract.dataset, check="not_null", column=column,
+                passed=failed == 0, severity=ERROR, failed_rows=failed,
+                total_rows=total, detail=f"{failed} null(s) in NOT NULL column",
+            )
+        )
+        record(mask, f"null_{column}")
+
+    # Primary key uniqueness. The report counts every copy; the split keeps the
+    # first, so the two use different `keep` arguments on the same comparison.
+    keys = [c for c in contract.primary_key if c in frame.columns]
+    if keys:
+        all_copies = frame.duplicated(subset=keys, keep=False)
+        failed = int(all_copies.sum())
+        report.add(
+            CheckResult(
+                dataset=contract.dataset, check="unique_primary_key",
+                column="+".join(keys), passed=failed == 0, severity=ERROR,
+                failed_rows=failed, total_rows=total,
+                detail=f"{failed} row(s) share a primary key",
+            )
+        )
+        record(frame.duplicated(subset=keys, keep="first"), "duplicate_primary_key")
+
+    # Type conformance: reported only. The Silver cast repairs these, so they
+    # do not quarantine anything.
+    report.extend(type_checks(frame, contract))
+
+    # Declared ranges
+    for column, (low, high) in contract.ranges.items():
+        if column not in frame.columns:
+            continue
+        values = pd.to_numeric(frame[column], errors="coerce")
+        mask = values.notna() & ((values < low) | (values > high))
+        failed = int(mask.sum())
+        report.add(
+            CheckResult(
+                dataset=contract.dataset, check="value_range", column=column,
+                passed=failed == 0, severity=ERROR, failed_rows=failed,
+                total_rows=total, detail=f"{failed} value(s) outside [{low}, {high}]",
+            )
+        )
+        record(mask, f"out_of_range_{column}")
+
+    # Foreign keys
+    for fk in contract.foreign_keys:
+        if fk.column not in frame.columns:
+            continue
+        parent = (parents or {}).get(fk.references_dataset)
+        if parent is None or fk.references_column not in parent.columns:
+            log.warning(
+                "skipping FK %s.%s -> %s.%s: parent not available",
+                contract.dataset, fk.column, fk.references_dataset, fk.references_column,
+            )
+            continue
+
+        mask = _orphan_mask(frame, fk.column, parent, fk.references_column)
+        failed = int(mask.sum())
+        report.add(
+            CheckResult(
+                dataset=contract.dataset, check="referential_integrity",
+                column=fk.column, passed=failed == 0, severity=ERROR,
+                failed_rows=failed, total_rows=total,
+                detail=(
+                    f"{failed} value(s) with no match in "
+                    f"{fk.references_dataset}.{fk.references_column}"
+                ),
+            )
+        )
+        record(mask, f"orphan_{fk.column}")
+
+    clean = frame.loc[~bad].copy()
+    rejected = frame.loc[bad].copy()
+    if len(rejected):
+        rejected["quarantine_reason"] = reasons.loc[bad]
+
+    log.info(report.summary())
+    return report, clean, rejected
 
 
 def reports_from_records(records: Sequence[Sequence[dict]]) -> list[QualityReport]:

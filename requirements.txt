@@ -11,6 +11,10 @@ psycopg2-binary>=2.9
 # Install only for the Snowflake target:
 #   pip install "snowflake-connector-python[pandas]>=3.6"
 
+# Out-of-core execution engine for the Gold stage (optional; the pandas
+# engine is the default and this is only needed for `--engine duckdb`).
+duckdb>=1.0
+
 # Transformations and tests
 dbt-core>=1.7
 dbt-postgres>=1.7

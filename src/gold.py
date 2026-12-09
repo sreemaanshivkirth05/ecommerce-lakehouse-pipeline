@@ -32,13 +32,13 @@ transform.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 
 import numpy as np
 import pandas as pd
 
 from src.config import CALENDAR, GOLD, PARTITION_COLUMN, layer_key
+from src.keys import surrogate_key_series
 from src.storage import Storage
 
 log = logging.getLogger(__name__)
@@ -60,21 +60,8 @@ REVENUE_STATUSES = ("completed", "shipped")
 
 
 def _surrogate_key(series: pd.Series, prefix: str) -> pd.Series:
-    """Deterministic surrogate key derived from the natural key.
-
-    Hashing rather than dense-ranking is what makes this safe under
-    partitioned loads: the key for ``O20240917000001`` is the same whichever
-    partition is being processed and whatever else is in the frame. A dense
-    rank would renumber every row whenever the slice changed, so a reprocessed
-    day would silently repoint its foreign keys at different rows.
-    """
-    salted = (prefix + ":" + series.astype("string").fillna("")).to_numpy()
-    # 63-bit positive integers: inside BIGINT and NUMBER(38,0) on both targets.
-    keys = [
-        int.from_bytes(hashlib.blake2b(str(s).encode(), digest_size=8).digest(), "big") >> 1
-        for s in salted
-    ]
-    return pd.Series(keys, index=series.index, dtype="int64", name=f"{prefix}_sk")
+    """Deterministic surrogate key. See src/keys.py for the derivation."""
+    return surrogate_key_series(series, prefix)
 
 
 def build_dim_date(calendar=CALENDAR) -> pd.DataFrame:
@@ -265,12 +252,26 @@ def run(
     storage: Storage,
     silver: dict[str, pd.DataFrame],
     ingest_date: str,
+    engine: str = "pandas",
 ) -> dict[str, pd.DataFrame]:
-    """Build every Gold model for one partition."""
+    """Build every Gold model for one partition.
+
+    ``engine`` selects the execution backend. "pandas" is the default and the
+    one the pipeline uses; "duckdb" computes the facts out of core, for
+    partitions too large to hold in memory. See src/gold_duckdb.py for when
+    that trade is worth making.
+    """
     required = {"customers", "products", "orders", "order_items", "payments"}
     missing = required - silver.keys()
     if missing:
         raise KeyError(f"gold needs silver datasets {sorted(missing)}")
+
+    if engine == "duckdb":
+        from src import gold_duckdb
+
+        return gold_duckdb.run(storage, silver, ingest_date)
+    if engine != "pandas":
+        raise ValueError(f"unknown engine {engine!r}; expected 'pandas' or 'duckdb'")
 
     dim_date = build_dim_date()
     dim_customers = build_dim_customers(silver["customers"], ingest_date)
